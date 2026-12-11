@@ -157,6 +157,23 @@ func TestHTTPHost(t *testing.T) {
 	}
 }
 
+// TestHTTPHostTruncated checks that a request that ends before the line
+// break of its Host header is an error, however much of it is there.
+func TestHTTPHostTruncated(t *testing.T) {
+	head := "GET / HTTP/1.1\r\nUser-Agent: test\r\nHost: example.org\r\n"
+	request := head + "Accept: */*\r\n\r\n"
+	for n := 0; n < len(head); n++ {
+		got, err := HTTPHost(strings.NewReader(request[:n]))
+		if err == nil {
+			t.Fatalf("truncated to %q: want error, got host %q", request[:n], got)
+		}
+	}
+	for n := len(head); n <= len(request); n++ {
+		got, err := HTTPHost(strings.NewReader(request[:n]))
+		checkResult(t, got, err, "example.org", nil)
+	}
+}
+
 // TestHTTPHostLongLines checks lines that do not fit in the read buffer.
 // The part of such a line that follows the first buffer must not be parsed
 // as a header of its own.

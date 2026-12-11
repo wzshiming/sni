@@ -40,7 +40,7 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		return "", err
 	}
 	for {
-		line, isPrefix, err := reader.ReadLine()
+		line, isPrefix, err := readLine(reader)
 		if err != nil {
 			return "", err
 		}
@@ -99,11 +99,33 @@ func hasHTTPHeaderKey(line, key []byte) bool {
 	return bytes.EqualFold(line[:len(key)], key)
 }
 
+// readLine reads a line and returns it without its line break, like
+// bufio.Reader.ReadLine. Unlike it, the end of the stream does not end a
+// line: what is left there without a line break was cut off and is reported
+// as io.ErrUnexpectedEOF.
+func readLine(reader *bufio.Reader) (line []byte, isPrefix bool, err error) {
+	line, err = reader.ReadSlice('\n')
+	switch {
+	case err == bufio.ErrBufferFull:
+		return line, true, nil
+	case err == io.EOF && len(line) > 0:
+		return nil, false, io.ErrUnexpectedEOF
+	case err != nil:
+		return nil, false, err
+	}
+
+	line = line[:len(line)-1]
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	return line, false, nil
+}
+
 // discardLine reads up to and including the next line break, however long
 // the line is, as long as it does not consume more than *remaining bytes.
 func discardLine(reader *bufio.Reader, remaining *int) error {
 	for {
-		line, isPrefix, err := reader.ReadLine()
+		line, isPrefix, err := readLine(reader)
 		if err != nil {
 			return err
 		}
