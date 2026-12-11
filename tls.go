@@ -16,6 +16,10 @@ const (
 	extensionTypeServerName  = 0
 	nameTypeHostName         = 0
 
+	// maxClientHelloLength is the length of the longest ClientHello, with
+	// its handshake header, that TLSHost puts together from records.
+	maxClientHelloLength = 1 << 16
+
 	// maxHostNameLength is the length of the longest DNS name.
 	maxHostNameLength = 255
 )
@@ -23,67 +27,139 @@ const (
 // TLSHost returns the host name that a TLS client asks for in the
 // server_name extension of its ClientHello.
 //
-// It reads the first TLS record from r and nothing after it.
-// ErrNotFound is returned if the ClientHello carries no host name.
+// It reads the records that hold the ClientHello and nothing after them.
+// A ClientHello is usually sent in one record, but a client may spread it
+// over several. ErrNotFound is returned if the ClientHello carries no host
+// name.
 func TLSHost(r io.Reader) (string, error) {
-	buf := recordPool.Get().(*[]byte)
-	defer recordPool.Put(buf)
+	buf := recordPool.Get().(*recordBuffer)
+	defer func() {
+		// A buffer that grew for a ClientHello in several records is not
+		// kept, it would hold on to the memory for good.
+		if cap(buf.data) <= maxRecordLength {
+			recordPool.Put(buf)
+		}
+	}()
 
-	record, err := readRecord(r, buf)
+	hello, err := readClientHello(r, buf)
 	if err != nil {
 		return "", err
 	}
-	return parseClientHello(record)
+	return parseClientHello(hello)
 }
 
-// recordPool is a pool of buffers that hold a record.
+// recordBuffer is what the records of a ClientHello are read into.
+// The header is here rather than on the stack, where it would escape to the
+// heap once it is passed to Read.
+type recordBuffer struct {
+	header [recordHeaderLength]byte
+	data   []byte
+}
+
+// recordPool is a pool of recordBuffer.
 var recordPool = &sync.Pool{
 	New: func() interface{} {
 		// enough for the client hello of the common clients
-		buf := make([]byte, 2048)
-		return &buf
+		return &recordBuffer{data: make([]byte, 2048)}
 	},
 }
 
-// readRecord reads a handshake record from r into buf, which is replaced by
-// a larger one if the record does not fit, and returns the record's content.
-func readRecord(r io.Reader, buf *[]byte) ([]byte, error) {
-	header := (*buf)[:recordHeaderLength]
-
-	// Check the record header before asking for the rest of the record:
-	// a peer that speaks another protocol may have sent fewer bytes than that
-	// and be waiting for an answer, so reading more would block.
-	n, err := io.ReadAtLeast(r, header, 1)
-	if err != nil {
-		return nil, fmt.Errorf("record header: %w", err)
-	}
-	if header[0] != recordTypeHandshake {
-		return nil, newNotTLSError(header[:n])
-	}
-	if n < recordHeaderLength {
-		m, err := io.ReadFull(r, header[n:])
-		n += m
+// readClientHello reads the handshake records that hold a ClientHello into
+// buf, whose data is replaced by a larger slice if they do not fit, and
+// returns the ClientHello with its handshake header.
+//
+// A handshake message may be split across records, see RFC 8446 section
+// 5.1, so records are read until the message is complete.
+func readClientHello(r io.Reader, buf *recordBuffer) ([]byte, error) {
+	hello := buf.data[:0]
+	for first := true; ; first = false {
+		length, err := readRecordHeader(r, buf.header[:], first)
 		if err != nil {
-			return nil, fmt.Errorf("record header: %q: %w", header[:n], err)
+			return nil, err
+		}
+		if length == 0 {
+			// Not allowed for handshake records, and it would let a peer
+			// keep this loop going without sending any of the message.
+			return nil, malformed("empty record")
+		}
+		if len(hello)+length > maxClientHelloLength {
+			return nil, fmt.Errorf("client hello too long: more than %d bytes", maxClientHelloLength)
+		}
+		if cap(hello)-len(hello) < length {
+			grown := make([]byte, len(hello), len(hello)+length)
+			copy(grown, hello)
+			hello = grown
+			buf.data = grown
+		}
+		start := len(hello)
+		hello = hello[:start+length]
+		n, err := io.ReadFull(r, hello[start:])
+		if err != nil {
+			return nil, fmt.Errorf("record: read %d of %d bytes: %w", n, length, err)
+		}
+
+		// Check the type before more records are waited for.
+		if hello[0] != handshakeTypeClientHello {
+			return nil, fmt.Errorf("not a client hello: handshake type %d", hello[0])
+		}
+		if len(hello) < handshakeHeaderLength {
+			continue
+		}
+		messageLength := handshakeHeaderLength + (int(hello[1])<<16 | int(hello[2])<<8 | int(hello[3]))
+		if messageLength > maxClientHelloLength {
+			return nil, fmt.Errorf("client hello too long: %d", messageLength)
+		}
+		if len(hello) >= messageLength {
+			return hello[:messageLength], nil
 		}
 	}
-	if header[1] != 0x03 {
-		return nil, newNotTLSError(header[:n])
+}
+
+// readRecordHeader reads the header of a handshake record into header and
+// returns the length of the record's content.
+//
+// For the first record of the stream, the header is checked before the rest
+// of it is asked for: a peer that speaks another protocol may have sent fewer
+// bytes than that and be waiting for an answer, so reading more would block.
+func readRecordHeader(r io.Reader, header []byte, first bool) (int, error) {
+	if !first {
+		n, err := io.ReadFull(r, header)
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, fmt.Errorf("record header: %q: %w", header[:n], err)
+		}
+		// A handshake message must not be interleaved with records of
+		// another type.
+		if header[0] != recordTypeHandshake || header[1] != 0x03 {
+			return 0, fmt.Errorf("unexpected record in client hello: %q", header)
+		}
+	} else {
+		n, err := io.ReadAtLeast(r, header, 1)
+		if err != nil {
+			return 0, fmt.Errorf("record header: %w", err)
+		}
+		if header[0] != recordTypeHandshake {
+			return 0, newNotTLSError(header[:n])
+		}
+		if n < recordHeaderLength {
+			m, err := io.ReadFull(r, header[n:])
+			n += m
+			if err != nil {
+				return 0, fmt.Errorf("record header: %q: %w", header[:n], err)
+			}
+		}
+		if header[1] != 0x03 {
+			return 0, newNotTLSError(header[:n])
+		}
 	}
 
 	length := int(header[3])<<8 | int(header[4])
 	if length > maxRecordLength {
-		return nil, fmt.Errorf("record too long: %d", length)
+		return 0, fmt.Errorf("record too long: %d", length)
 	}
-	if length > len(*buf) {
-		*buf = make([]byte, length)
-	}
-	record := (*buf)[:length]
-	n, err = io.ReadFull(r, record)
-	if err != nil {
-		return nil, fmt.Errorf("record: read %d of %d bytes: %w", n, length, err)
-	}
-	return record, nil
+	return length, nil
 }
 
 // notTLSError is an ErrNotTLS that shows the start of the stream.
