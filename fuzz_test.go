@@ -1,0 +1,82 @@
+package sni
+
+import (
+	"bytes"
+	"io"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+// The fuzz targets feed arbitrary bytes to the parsers. Whatever the input,
+// a parser must not panic, must return either a host or an error, must take
+// the host from the input, and must not depend on how the input is chunked.
+//
+// Without -fuzz only the seeds are run, as part of the normal tests.
+
+func FuzzTLSHost(f *testing.F) {
+	f.Add(fuzzClientHello)
+	f.Add(fuzzClientHello[:len(fuzzClientHello)-1])
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"))
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fuzzHost(t, TLSHost, data)
+	})
+}
+
+func FuzzHTTPHost(f *testing.F) {
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"))
+	f.Add([]byte("GET / HTTP/1.1\r\nUser-Agent: fuzz\r\nhost:example.org:8080\r\n\r\n"))
+	f.Add([]byte("GET / HTTP/1.0\n\n"))
+	f.Add([]byte("GET / HTTP/1.1\r\nX-Pad: " + strings.Repeat("a", 5000) + "\r\nHost: example.org\r\n\r\n"))
+	f.Add(fuzzClientHello)
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		host := fuzzHost(t, HTTPHost, data)
+		if strings.ContainsAny(host, "\r\n") {
+			t.Errorf("host %q contains a line break", host)
+		}
+		if host != strings.TrimSpace(host) {
+			t.Errorf("host %q is surrounded by white space", host)
+		}
+	})
+}
+
+// fuzzHost runs a parser on data and checks what all parsers have in common.
+func fuzzHost(t *testing.T, parse func(io.Reader) (string, error), data []byte) string {
+	host, err := parse(bytes.NewReader(data))
+	switch {
+	case err != nil && host != "":
+		t.Errorf("got both host %q and error %v", host, err)
+	case err == nil && host == "":
+		t.Errorf("got neither a host nor an error")
+	case !bytes.Contains(data, []byte(host)):
+		t.Errorf("host %q is not part of the input", host)
+	}
+
+	// A connection delivers the same bytes in pieces of any size.
+	host2, err2 := parse(iotest.OneByteReader(bytes.NewReader(data)))
+	if host2 != host || (err2 == nil) != (err == nil) {
+		t.Errorf("read at once: %q, %v; read byte by byte: %q, %v", host, err, host2, err2)
+	}
+	return host
+}
+
+// fuzzClientHello is a minimal ClientHello for example.org.
+var fuzzClientHello = []byte{
+	0x16, 0x03, 0x01, 0x00, 0x43, // record: handshake, version, length
+	0x01, 0x00, 0x00, 0x3f, // handshake: client_hello, length
+	0x03, 0x03, // version
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // random
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	0x00,                   // session id
+	0x00, 0x02, 0x13, 0x01, // cipher suites
+	0x01, 0x00, // compression methods
+	0x00, 0x14, // extensions
+	0x00, 0x00, 0x00, 0x10, // server_name
+	0x00, 0x0e, // list of names
+	0x00, 0x00, 0x0b, // host_name
+	'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'o', 'r', 'g',
+}
