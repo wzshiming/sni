@@ -46,6 +46,53 @@ func BenchmarkHTTPHost(b *testing.B) {
 	})
 }
 
+func BenchmarkQUICHost(b *testing.B) {
+	// the sample packet of RFC 9001
+	b.Run("one datagram", func(b *testing.B) {
+		benchQUICHost(b, quicTestdata(b, "rfc9001.hex"), "example.com")
+	})
+	// Chrome, which sends a post-quantum key share and cuts its
+	// ClientHello into pieces that it sends in a random order.
+	b.Run("two datagrams", func(b *testing.B) {
+		benchQUICHost(b, quicTestdata(b, "chrome.hex")[:2], "example.org")
+	})
+}
+
+// BenchmarkQUICHostNotQUIC is the case of a port shared with other
+// protocols, where QUICHost is asked about a datagram that is not QUIC.
+func BenchmarkQUICHostNotQUIC(b *testing.B) {
+	// most datagrams of other protocols are too small for an Initial packet
+	b.Run("small datagram", func(b *testing.B) {
+		benchQUICHost(b, [][]byte{make([]byte, 100)}, "")
+	})
+	b.Run("large datagram", func(b *testing.B) {
+		benchQUICHost(b, [][]byte{make([]byte, quicMinInitialDatagram)}, "")
+	})
+	// a packet of a QUIC connection that is under way
+	b.Run("short header", func(b *testing.B) {
+		benchQUICHost(b, [][]byte{bytes.Repeat([]byte{0x40}, quicMinInitialDatagram)}, "")
+	})
+}
+
+// benchQUICHost benchmarks QUICHost on a connection that the datagrams come
+// from. An empty want means that it is expected to fail.
+func benchQUICHost(b *testing.B, datagrams [][]byte, want string) {
+	reader := &datagramReader{t: b, datagrams: datagrams}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	reads := 0
+	for i := 0; i < b.N; i++ {
+		reader.reads = 0
+		got, err := QUICHost(reader)
+		if got != want || (err == nil) != (want != "") {
+			b.Fatalf("want %q, got %q, %v", want, got, err)
+		}
+		reads += reader.reads
+	}
+	b.ReportMetric(float64(reads)/float64(b.N), "reads/op")
+}
+
 // benchHost benchmarks host on a stream that starts with data.
 // An empty want means that host is expected to fail.
 func benchHost(b *testing.B, host func(io.Reader) (string, error), data []byte, want string) {
