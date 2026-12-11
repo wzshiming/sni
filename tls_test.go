@@ -241,6 +241,64 @@ func TestTLSHostNotClientHello(t *testing.T) {
 	}
 }
 
+// TestTLSHostRecordLength checks that nothing is read past the end of the
+// record that holds the ClientHello.
+func TestTLSHostRecordLength(t *testing.T) {
+	serverName := serverNameExtension("example.org")
+	withoutExtensions := clientHello(helloSpec{noExtensions: true})
+
+	tests := []struct {
+		name    string
+		input   []byte
+		wantErr error
+	}{
+		{
+			name:    "no extensions",
+			input:   withoutExtensions,
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "extensions after the end of the record",
+			input:   append(append(append([]byte{}, withoutExtensions...), uint16Bytes(len(serverName))...), serverName...),
+			wantErr: ErrNotFound,
+		},
+		{
+			name: "extensions longer than the record",
+			input: func() []byte {
+				// the extensions claim to include what follows the record
+				hello := clientHello(helloSpec{extensions: [][]byte{extension(21, make([]byte, 16))}})
+				extensionsLength := hello[len(hello)-20-2:]
+				copy(extensionsLength, uint16Bytes(20+len(serverName)))
+				return append(hello, serverName...)
+			}(),
+			wantErr: errAny,
+		},
+		{
+			name: "server name longer than the record",
+			input: func() []byte {
+				hello := clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example")}})
+				nameLength := hello[len(hello)-len("example")-2:]
+				copy(nameLength, uint16Bytes(len("example.org")))
+				return append(hello, ".org"...)
+			}(),
+			wantErr: errAny,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TLSHost(bytes.NewReader(tt.input))
+			checkResult(t, got, err, "", tt.wantErr)
+
+			r := &blockingReader{r: bytes.NewReader(tt.input)}
+			got, err = TLSHost(r)
+			checkResult(t, got, err, "", tt.wantErr)
+			if r.blocked {
+				t.Error("waited for more data after the end of the input")
+			}
+		})
+	}
+}
+
 // TestTLSHostTruncated checks that every incomplete ClientHello is an error.
 func TestTLSHostTruncated(t *testing.T) {
 	name := "example.org"
@@ -311,6 +369,8 @@ type helloSpec struct {
 	// cipherSuites is the number of cipher suites, 2 if zero.
 	cipherSuites int
 	extensions   [][]byte
+	// noExtensions leaves out the extensions block, length included.
+	noExtensions bool
 }
 
 // clientHello returns a TLS record holding a ClientHello.
@@ -329,9 +389,11 @@ func clientHello(spec helloSpec) []byte {
 		body = append(body, uint16Bytes(0x1300+i)...)
 	}
 	body = append(body, 1, 0) // compression methods: null
-	extensions := bytes.Join(spec.extensions, nil)
-	body = append(body, uint16Bytes(len(extensions))...)
-	body = append(body, extensions...)
+	if !spec.noExtensions {
+		extensions := bytes.Join(spec.extensions, nil)
+		body = append(body, uint16Bytes(len(extensions))...)
+		body = append(body, extensions...)
+	}
 
 	var handshake []byte
 	handshake = append(handshake, 0x01) // client_hello
