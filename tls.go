@@ -58,7 +58,7 @@ func readRecord(r io.Reader, buf *[]byte) ([]byte, error) {
 		return nil, fmt.Errorf("record header: %w", err)
 	}
 	if header[0] != recordTypeHandshake {
-		return nil, fmt.Errorf("not a TLS handshake: %q", header[:n])
+		return nil, newNotTLSError(header[:n])
 	}
 	if n < recordHeaderLength {
 		m, err := io.ReadFull(r, header[n:])
@@ -68,7 +68,7 @@ func readRecord(r io.Reader, buf *[]byte) ([]byte, error) {
 		}
 	}
 	if header[1] != 0x03 {
-		return nil, fmt.Errorf("not a TLS handshake: %q", header[:n])
+		return nil, newNotTLSError(header[:n])
 	}
 
 	length := int(header[3])<<8 | int(header[4])
@@ -84,6 +84,29 @@ func readRecord(r io.Reader, buf *[]byte) ([]byte, error) {
 		return nil, fmt.Errorf("record: read %d of %d bytes: %w", n, length, err)
 	}
 	return record, nil
+}
+
+// notTLSError is an ErrNotTLS that shows the start of the stream.
+//
+// Finding out that a stream is not TLS is the normal case where several
+// protocols share a port, so the message is only formatted on demand.
+type notTLSError struct {
+	header [recordHeaderLength]byte
+	n      int
+}
+
+func newNotTLSError(header []byte) error {
+	e := &notTLSError{}
+	e.n = copy(e.header[:], header)
+	return e
+}
+
+func (e *notTLSError) Error() string {
+	return fmt.Sprintf("%s: %q", ErrNotTLS.Error(), e.header[:e.n])
+}
+
+func (e *notTLSError) Unwrap() error {
+	return ErrNotTLS
 }
 
 // parseClientHello returns the host name in a record holding a ClientHello.

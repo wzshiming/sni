@@ -163,7 +163,7 @@ func TestTLSHost(t *testing.T) {
 		{
 			name:    "http request",
 			hello:   []byte("GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: test\r\n\r\n"),
-			wantErr: errAny,
+			wantErr: ErrNotTLS,
 		},
 		{
 			name:    "empty",
@@ -187,10 +187,11 @@ func TestTLSHost(t *testing.T) {
 // that can be told, without waiting for more data from the peer.
 func TestTLSHostNotTLS(t *testing.T) {
 	tests := []struct {
-		name  string
-		input string
+		name        string
+		input       string
+		wantMessage string
 	}{
-		{name: "short http request", input: "GET / HTTP/1.0\r\n\r\n"},
+		{name: "short http request", input: "GET / HTTP/1.0\r\n\r\n", wantMessage: `not a TLS handshake: "GET /"`},
 		{name: "long http request", input: "GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: test\r\n\r\n"},
 		{name: "socks5 greeting", input: "\x05\x01\x00"},
 		{name: "single byte", input: "\x00"},
@@ -201,9 +202,12 @@ func TestTLSHostNotTLS(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &blockingReader{r: strings.NewReader(tt.input)}
 			got, err := TLSHost(r)
-			checkResult(t, got, err, "", errAny)
+			checkResult(t, got, err, "", ErrNotTLS)
 			if r.blocked {
 				t.Errorf("waited for more data after %q", tt.input)
+			}
+			if want := tt.wantMessage; want != "" && err.Error() != want {
+				t.Errorf("want message %q, got %q", want, err.Error())
 			}
 		})
 	}
@@ -237,6 +241,10 @@ func TestTLSHostNotClientHello(t *testing.T) {
 		got, err := TLSHost(bytes.NewReader(hello))
 		if err == nil {
 			t.Errorf("handshake type %d: want error, got host %q", typ, got)
+		}
+		// It is TLS, only not the message that is expected.
+		if errors.Is(err, ErrNotTLS) {
+			t.Errorf("handshake type %d: want an error other than ErrNotTLS, got %v", typ, err)
 		}
 	}
 }
