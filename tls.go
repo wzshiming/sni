@@ -188,14 +188,13 @@ func parseServerName(data parser) (string, error) {
 		if len(name) > maxHostNameLength {
 			return "", fmt.Errorf("host name too long: %d", len(name))
 		}
-		// White space and control characters are not allowed in a host
-		// name. A peer that sends them may be trying to inject them into
-		// logs or into a request built from the name, so there is no host
-		// to report. This is the same rule as HTTPHost applies.
-		for _, c := range name {
-			if c <= ' ' || c == 0x7f {
-				return "", fmt.Errorf("invalid character %q in host name", c)
-			}
+		// White space, control characters and characters such as "/" or
+		// "@" are not allowed in a host name. A peer that sends them may be
+		// trying to inject them into logs or into a request built from the
+		// name, so there is no host to report. This is the same rule as
+		// HTTPHost applies.
+		if err := checkHost([]byte(name)); err != nil {
+			return "", fmt.Errorf("%w in host name", err)
 		}
 		return string(name), nil
 	}

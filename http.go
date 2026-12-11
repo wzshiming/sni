@@ -106,17 +106,43 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 
 // checkHost checks the characters of a host.
 //
-// White space and control characters, a bare CR among them, are not allowed
-// in a host. Servers reject such a request or read the host differently, so
-// there is no host to report.
+// Only the characters of a host and port in a URI are allowed, see RFC 3986
+// section 3.2.2: letters, digits, "-._~", "!$&'()*+,;=", "%" for
+// percent-encoding and IPv6 zones, ":" for the port and IPv6 addresses, and
+// "[]" around those. Characters beyond ASCII are let through for
+// internationalized names that were not converted to Punycode.
+//
+// That leaves out white space and control characters, a bare CR among them,
+// which servers reject or read differently, and characters such as "/?#@\"
+// that end the host or separate user information in a URL built from it.
+// Either way the host is not the one a server would see, so there is no
+// host to report.
 func checkHost[T string | []byte](host T) error {
 	for i := 0; i < len(host); i++ {
-		if c := host[i]; c <= ' ' || c == 0x7f {
+		if c := host[i]; !hostChars[c] {
 			return fmt.Errorf("invalid character %q", c)
 		}
 	}
 	return nil
 }
+
+// hostChars tells the characters that checkHost allows.
+var hostChars = func() (table [256]bool) {
+	for c := '0'; c <= '9'; c++ {
+		table[c] = true
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		table[c] = true
+		table[c-'a'+'A'] = true
+	}
+	for _, c := range "-._~!$&'()*+,;=%:[]" {
+		table[c] = true
+	}
+	for c := 0x80; c <= 0xff; c++ {
+		table[c] = true
+	}
+	return table
+}()
 
 // readRequestLine consumes the request line and checks that it has the form
 // "method SP request-target SP HTTP-version", see RFC 9112 section 3.
@@ -145,9 +171,15 @@ func readRequestLine(reader *bufio.Reader, remaining *int) (authority string, er
 		if lineLength == 0 {
 			// The line starts with the method, which has been checked,
 			// and the space after it.
-			a, ok := absoluteFormAuthority(line[methodLength+1:], isPrefix)
+			a, userinfo, ok := absoluteFormAuthority(line[methodLength+1:], isPrefix)
 			if !ok {
 				return "", errors.New("authority of the request target too long")
+			}
+			// The user information has to be checked as well: a parser
+			// that takes a character in it, such as "\", for the end
+			// of the authority sees another host.
+			if err := checkHost(userinfo); err != nil {
+				return "", fmt.Errorf("%w in user information of the request target", err)
 			}
 			// The line is overwritten by the next read.
 			authority = string(a)
@@ -184,12 +216,12 @@ func readRequestLine(reader *bufio.Reader, remaining *int) (authority string, er
 
 // absoluteFormAuthority returns the authority of a request target in
 // absolute form, as in "http://user@example.org:8080/path", without the user
-// information: "example.org:8080". It returns nil for a target in another
-// form or without an authority.
+// information: "example.org:8080", and the user information apart: "user".
+// It returns nil for a target in another form or without an authority.
 //
 // The target is the start of the request line after the method. If it is cut
 // off (more is true) before the end of the authority, ok is false.
-func absoluteFormAuthority(target []byte, more bool) (authority []byte, ok bool) {
+func absoluteFormAuthority(target []byte, more bool) (authority, userinfo []byte, ok bool) {
 	// scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), see RFC 3986
 	i := 0
 	for ; i < len(target); i++ {
@@ -203,16 +235,16 @@ func absoluteFormAuthority(target []byte, more bool) (authority []byte, ok bool)
 	if i == 0 || !bytes.HasPrefix(rest, []byte("://")) {
 		if more && len(rest) < len("://") {
 			// The buffer is far larger than any scheme.
-			return nil, false
+			return nil, nil, false
 		}
-		return nil, true
+		return nil, nil, true
 	}
 	rest = rest[len("://"):]
 
 	end := bytes.IndexAny(rest, "/?# ")
 	if end < 0 {
 		if more {
-			return nil, false
+			return nil, nil, false
 		}
 		// The line ends in the authority, so it has no version and is
 		// rejected by the caller.
@@ -220,9 +252,10 @@ func absoluteFormAuthority(target []byte, more bool) (authority []byte, ok bool)
 	}
 	authority = rest[:end]
 	if at := bytes.LastIndexByte(authority, '@'); at >= 0 {
+		userinfo = authority[:at]
 		authority = authority[at+1:]
 	}
-	return authority, true
+	return authority, userinfo, true
 }
 
 // readMethod checks that the stream starts with a method followed by
