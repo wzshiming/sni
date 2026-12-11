@@ -2,6 +2,7 @@ package sni
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -185,6 +186,73 @@ func TestHTTPHostLongLines(t *testing.T) {
 			checkResult(t, got, err, tt.want, tt.wantErr)
 		})
 	}
+}
+
+// TestHTTPHostHeaderLimit checks that HTTPHost gives up on oversized headers
+// instead of reading for as long as the peer keeps sending.
+func TestHTTPHostHeaderLimit(t *testing.T) {
+	header := "X-Pad: " + strings.Repeat("a", 91) + "\r\n" // 100 bytes
+	lines := func(n int) string {
+		return strings.Repeat(header, n)
+	}
+	requestLine := "GET / HTTP/1.1\r\n"
+
+	t.Run("host within the limit", func(t *testing.T) {
+		request := requestLine + lines(maxHTTPHeaderBytes/len(header)-2) + "Host: example.org\r\n\r\n"
+		got, err := HTTPHost(strings.NewReader(request))
+		checkResult(t, got, err, "example.org", nil)
+	})
+
+	t.Run("host beyond the limit", func(t *testing.T) {
+		request := requestLine + lines(maxHTTPHeaderBytes/len(header)+1) + "Host: example.org\r\n\r\n"
+		got, err := HTTPHost(strings.NewReader(request))
+		checkResult(t, got, err, "", ErrHeaderTooLarge)
+	})
+
+	t.Run("single long line", func(t *testing.T) {
+		request := requestLine + "X-Pad: " + strings.Repeat("a", 2*maxHTTPHeaderBytes) + "\r\nHost: example.org\r\n\r\n"
+		got, err := HTTPHost(strings.NewReader(request))
+		checkResult(t, got, err, "", ErrHeaderTooLarge)
+	})
+
+	t.Run("long request line", func(t *testing.T) {
+		request := "GET /" + strings.Repeat("a", 2*maxHTTPHeaderBytes) + " HTTP/1.1\r\nHost: example.org\r\n\r\n"
+		got, err := HTTPHost(strings.NewReader(request))
+		checkResult(t, got, err, "", ErrHeaderTooLarge)
+	})
+
+	t.Run("endless stream", func(t *testing.T) {
+		r := &countingReader{r: endlessReader(header)}
+		got, err := HTTPHost(r)
+		checkResult(t, got, err, "", ErrHeaderTooLarge)
+		// The buffered reader may read ahead by up to its buffer size.
+		if max := maxHTTPHeaderBytes + 4096; r.n > max {
+			t.Errorf("read %d bytes, want at most %d", r.n, max)
+		}
+	})
+}
+
+// endlessReader repeats s forever.
+type endlessReader string
+
+func (e endlessReader) Read(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		n += copy(p[n:], e)
+	}
+	return n, nil
+}
+
+// countingReader counts the bytes read from r.
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }
 
 // TestHTTPHostClient checks the request sent by a real HTTP client.
