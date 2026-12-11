@@ -161,6 +161,38 @@ func TestTLSHost(t *testing.T) {
 			wantErr: errAny,
 		},
 		{
+			name:    "NUL in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org\x00.example.com")}}),
+			wantErr: errAny,
+		},
+		{
+			name:    "line break in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org\r\nX-Injected: 1")}}),
+			wantErr: errAny,
+		},
+		{
+			name:    "space in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org example.com")}}),
+			wantErr: errAny,
+		},
+		{
+			name:    "DEL in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org\x7f")}}),
+			wantErr: errAny,
+		},
+		{
+			name: "invalid host name is not skipped",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameListExtension(serverName(0, "bad name"), serverName(0, "example.org")),
+			}}),
+			wantErr: errAny,
+		},
+		{
+			name:  "non-ASCII host name",
+			hello: clientHello(helloSpec{extensions: [][]byte{serverNameExtension("b\xc3\xbccher.example")}}),
+			want:  "b\xc3\xbccher.example",
+		},
+		{
 			name:    "http request",
 			hello:   []byte("GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: test\r\n\r\n"),
 			wantErr: ErrNotTLS,

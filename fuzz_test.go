@@ -21,7 +21,8 @@ func FuzzTLSHost(f *testing.F) {
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		fuzzHost(t, TLSHost, data)
+		host := fuzzHost(t, TLSHost, data)
+		checkFuzzHostChars(t, host)
 	})
 }
 
@@ -35,13 +36,19 @@ func FuzzHTTPHost(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		host := fuzzHost(t, HTTPHost, data)
-		if strings.ContainsAny(host, "\r\n") {
-			t.Errorf("host %q contains a line break", host)
-		}
-		if host != strings.TrimSpace(host) {
-			t.Errorf("host %q is surrounded by white space", host)
-		}
+		checkFuzzHostChars(t, host)
 	})
+}
+
+// checkFuzzHostChars checks that a host holds no white space or control
+// characters, which no parser may report.
+func checkFuzzHostChars(t *testing.T, host string) {
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c <= ' ' || c == 0x7f {
+			t.Errorf("host %q contains the character %q", host, c)
+			return
+		}
+	}
 }
 
 // fuzzHost runs a parser on data and checks what all parsers have in common.
