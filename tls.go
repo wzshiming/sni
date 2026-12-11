@@ -168,6 +168,9 @@ func skipExtensionBlock(r io.Reader, tmp []byte) error {
 	if err != nil {
 		return fmt.Errorf("client hello: %q: %w", tmp[:n], err)
 	}
+	if tmp[recordHeaderLength] != 0x01 {
+		return fmt.Errorf("not a client hello: handshake type %d", tmp[recordHeaderLength])
+	}
 
 	sessionIDLength := int(tmp[sessionIDOffset])
 	_, err = io.ReadFull(r, tmp[:sessionIDLength+2])

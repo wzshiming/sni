@@ -226,6 +226,21 @@ func (b *blockingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// TestTLSHostNotClientHello checks that handshake messages other than
+// ClientHello are rejected, whatever they contain.
+func TestTLSHostNotClientHello(t *testing.T) {
+	const handshakeTypeOffset = 5
+	for _, typ := range []byte{0, 2, 4, 11, 0xff} {
+		hello := clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org")}})
+		hello[handshakeTypeOffset] = typ
+
+		got, err := TLSHost(bytes.NewReader(hello))
+		if err == nil {
+			t.Errorf("handshake type %d: want error, got host %q", typ, got)
+		}
+	}
+}
+
 // TestTLSHostTruncated checks that every incomplete ClientHello is an error.
 func TestTLSHostTruncated(t *testing.T) {
 	name := "example.org"
