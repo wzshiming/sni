@@ -130,8 +130,68 @@ func TestHTTPHost(t *testing.T) {
 			wantErr: ErrNotFound,
 		},
 		{
+			name:    "unknown method",
+			request: "BREW /pot HTTP/1.1\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "HTTP/1.0",
+			request: "GET / HTTP/1.0\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "ssh banner",
+			request: "SSH-2.0-OpenSSH_9.6 Ubuntu-3\r\nhost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "tls record",
+			request: "\x16\x03\x01\x00\x43\x01",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "lower case version",
+			request: "GET / http/1.1\r\nHost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "no version",
+			request: "GET /\r\nHost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "no request target",
+			request: "GET HTTP/1.1\r\nHost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "empty method",
+			request: " / HTTP/1.1\r\nHost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "method too long",
+			request: strings.Repeat("A", 40) + " / HTTP/1.1\r\nHost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "header before the request line",
+			request: "Host: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "empty line before the request line",
+			request: "\r\nGET / HTTP/1.1\r\nHost: example.org\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
 			name:    "empty",
 			request: "",
+			wantErr: errAny,
+		},
+		{
+			name:    "truncated in method",
+			request: "GE",
 			wantErr: errAny,
 		},
 		{
@@ -195,7 +255,7 @@ func TestHTTPHostLongLines(t *testing.T) {
 		},
 		{
 			name:    "host in the tail of a long request line",
-			request: pad("GET /") + "host:evil.example\r\nHost: example.org\r\n\r\n",
+			request: pad("GET /") + "host:evil.example HTTP/1.1\r\nHost: example.org\r\n\r\n",
 			want:    "example.org",
 		},
 		{
@@ -245,6 +305,52 @@ func TestHTTPHostLongLines(t *testing.T) {
 	}
 }
 
+// TestHTTPHostNotHTTP checks that a stream that does not start with a method
+// is rejected as soon as that can be told, without waiting for more data from
+// the peer.
+func TestHTTPHostNotHTTP(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"tls record", "\x16\x03\x01"},
+		{"binary", "\x00"},
+		{"method too long", strings.Repeat("A", maxMethodLength+1)},
+		{"space first", " "},
+		{"line break first", "\r\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			go client.Write([]byte(tt.input))
+
+			server.SetReadDeadline(time.Now().Add(5 * time.Second))
+			got, err := HTTPHost(server)
+			checkResult(t, got, err, "", ErrNotHTTP)
+		})
+	}
+}
+
+// TestHTTPHostRequestLineSplit checks the version of a request line that does
+// not fit in the read buffer, wherever the buffer boundary falls in it.
+func TestHTTPHostRequestLineSplit(t *testing.T) {
+	const bufSize = 4096 // default size of bufio.Reader
+	for _, end := range []string{" HTTP/1.1\r\n", " HTTP/1.1\n", " HTTP/1.x\r\n"} {
+		for i := 0; i <= len(end); i++ {
+			line := "GET /" + strings.Repeat("a", bufSize-len("GET /")-i) + end
+			request := line + "Host: example.org\r\n\r\n"
+			got, err := HTTPHost(strings.NewReader(request))
+			if end == " HTTP/1.x\r\n" {
+				checkResult(t, got, err, "", ErrNotHTTP)
+			} else {
+				checkResult(t, got, err, "example.org", nil)
+			}
+		}
+	}
+}
+
 // TestHTTPHostHeaderLimit checks that HTTPHost gives up on oversized headers
 // instead of reading for as long as the peer keeps sending.
 func TestHTTPHostHeaderLimit(t *testing.T) {
@@ -279,7 +385,7 @@ func TestHTTPHostHeaderLimit(t *testing.T) {
 	})
 
 	t.Run("endless stream", func(t *testing.T) {
-		r := &countingReader{r: endlessReader(header)}
+		r := &countingReader{r: io.MultiReader(strings.NewReader(requestLine), endlessReader(header))}
 		got, err := HTTPHost(r)
 		checkResult(t, got, err, "", ErrHeaderTooLarge)
 		// The buffered reader may read ahead by up to its buffer size.
