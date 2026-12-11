@@ -4,37 +4,165 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 func TestHTTPHost(t *testing.T) {
-	listener, err := net.Listen("tcp", ":0")
+	tests := []struct {
+		name    string
+		request string
+		want    string
+		// wantErr is matched with errors.Is; errAny matches any error.
+		wantErr error
+	}{
+		{
+			name:    "basic",
+			request: "GET / HTTP/1.1\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "after other headers",
+			request: "GET / HTTP/1.1\r\nUser-Agent: test\r\nAccept: */*\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "header name is case insensitive",
+			request: "GET / HTTP/1.1\r\nhOsT: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "with port",
+			request: "GET / HTTP/1.1\r\nHost: example.org:8080\r\n\r\n",
+			want:    "example.org:8080",
+		},
+		{
+			name:    "surrounding whitespace",
+			request: "GET / HTTP/1.1\r\nHost:\t example.org \r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "no whitespace",
+			request: "GET / HTTP/1.1\r\nHost:example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "bare LF line endings",
+			request: "GET / HTTP/1.1\nHost: example.org\n\n",
+			want:    "example.org",
+		},
+		{
+			name:    "first host header wins",
+			request: "GET / HTTP/1.1\r\nHost: example.org\r\nHost: example.com\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "header with the same length",
+			request: "GET / HTTP/1.1\r\nDate: today\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "header with host prefix",
+			request: "GET / HTTP/1.1\r\nHostname: example.com\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "body is not searched",
+			request: "POST / HTTP/1.1\r\nContent-Length: 19\r\n\r\nHost: example.org\r\n",
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "no host header",
+			request: "GET / HTTP/1.0\r\nUser-Agent: test\r\n\r\n",
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "empty host header",
+			request: "GET / HTTP/1.1\r\nHost: \r\n\r\n",
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "http2 preface",
+			request: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "empty",
+			request: "",
+			wantErr: errAny,
+		},
+		{
+			name:    "truncated in request line",
+			request: "GET / HT",
+			wantErr: errAny,
+		},
+		{
+			name:    "truncated before host header",
+			request: "GET / HTTP/1.1\r\nUser-Agent: test\r\n",
+			wantErr: errAny,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := HTTPHost(strings.NewReader(tt.request))
+			checkResult(t, got, err, tt.want, tt.wantErr)
+
+			// The result must not depend on how the stream is chunked.
+			got, err = HTTPHost(iotest.OneByteReader(strings.NewReader(tt.request)))
+			checkResult(t, got, err, tt.want, tt.wantErr)
+		})
+	}
+}
+
+// TestHTTPHostClient checks the request sent by a real HTTP client.
+func TestHTTPHostClient(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	want := "example.org"
+
+	type result struct {
+		name string
+		err  error
+	}
+	ch := make(chan result, 1)
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
-			t.Fatal(err)
+			ch <- result{err: err}
+			return
 		}
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		name, err := HTTPHost(conn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if name != want {
-			t.Errorf("want %q, got %q", want, name)
-		}
-		conn.Close()
+		ch <- result{name: name, err: err}
 	}()
+
 	cli := http.Client{
+		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return net.Dial(network, listener.Addr().String())
+				var d net.Dialer
+				return d.DialContext(ctx, network, listener.Addr().String())
 			},
 		},
 	}
+	// The server closes the connection without answering, so an error is expected here.
+	resp, err := cli.Get("http://example.org")
+	if err == nil {
+		resp.Body.Close()
+	}
 
-	cli.Get("http://" + want)
+	want := "example.org"
+	got := <-ch
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if got.name != want {
+		t.Errorf("want %q, got %q", want, got.name)
+	}
 }
