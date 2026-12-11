@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"sync"
 )
 
@@ -29,6 +28,12 @@ const (
 var ErrHeaderTooLarge = errors.New("http header too large")
 
 // HTTPHost returns the host from the HTTP header.
+//
+// It reads the request line and the headers up to the empty line that ends
+// them. A request with more than one Host header, a Host header that is
+// continued on the next line, or a header line that servers reject or read
+// differently, such as one with white space before the colon, is an error:
+// a server could take another host from it.
 //
 // If the request target is in absolute form, as in a request sent to a
 // proxy, the host is taken from it and the Host header is ignored, see
@@ -61,6 +66,16 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		}
 		return authority, nil
 	}
+	// The headers are read to their end: a request with more than one Host
+	// header is invalid, and servers differ in which one they take, see
+	// RFC 9112 section 3.2.
+	var (
+		found bool
+		host  string
+		// previous is the kind of the line before, to tell what a line
+		// that starts with white space continues.
+		previous = lineRequest
+	)
 	for {
 		line, isPrefix, err := readLine(reader)
 		if err != nil {
@@ -70,38 +85,101 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		if remaining < 0 {
 			return "", ErrHeaderTooLarge
 		}
+
+		// check for the end of the headers
+		if len(line) == 0 && !isPrefix {
+			if !found || host == "" {
+				return "", ErrNotFound
+			}
+			return host, nil
+		}
+
+		kind := lineOther
+		if line[0] == ' ' || line[0] == '\t' {
+			// The line continues the one before (obs-fold), see RFC 9112
+			// section 5.2. Servers either reject it or join it to that
+			// line, so a host that goes on here is not the whole host.
+			switch previous {
+			case lineRequest:
+				return "", errors.New("white space before the first header")
+			case lineKey:
+				return "", fmt.Errorf("%s header continued on the next line", string(key))
+			}
+		} else {
+			nameLength, ok := headerNameLength(line)
+			if !ok {
+				return "", newInvalidHeaderError(line)
+			}
+			if nameLength == len(key) && bytes.EqualFold(line[:nameLength], key) {
+				kind = lineKey
+			}
+		}
+
 		if isPrefix {
 			// The line does not fit in the buffer. The rest of it must be
 			// consumed here, otherwise it would be parsed as a new header.
-			if hasHTTPHeaderKey(line, key) {
+			if kind == lineKey {
 				return "", fmt.Errorf("%s header too long", string(key))
 			}
 			err = discardLine(reader, &remaining)
 			if err != nil {
 				return "", err
 			}
+			previous = kind
 			continue
 		}
 
-		// check for the end of the headers
-		if len(line) == 0 {
-			return "", ErrNotFound
+		if kind == lineKey {
+			if found {
+				return "", fmt.Errorf("more than one %s header", string(key))
+			}
+			found = true
+			value := bytes.TrimSpace(line[len(key)+1:])
+			if err := checkHost(value); err != nil {
+				return "", fmt.Errorf("%w in %s header", err, string(key))
+			}
+			host = string(value)
 		}
-
-		// check for the key
-		if !hasHTTPHeaderKey(line, key) {
-			continue
-		}
-
-		host := bytes.TrimSpace(line[len(key)+1:])
-		if len(host) == 0 {
-			return "", ErrNotFound
-		}
-		if err := checkHost(host); err != nil {
-			return "", fmt.Errorf("%w in %s header", err, string(key))
-		}
-		return string(host), nil
+		previous = kind
 	}
+}
+
+// Kinds of lines in the header, see getHTTPHeader.
+const (
+	lineRequest = iota // the request line
+	lineKey            // the header that is looked for
+	lineOther          // another header
+)
+
+// headerNameLength returns the length of the name at the start of a header
+// line. The name must be a token followed directly by a colon, see RFC 9112
+// section 5.1: servers reject white space before the colon, or take the line
+// for another header than it seems to be.
+func headerNameLength(line []byte) (int, bool) {
+	i := 0
+	for i < len(line) && isTokenChar(line[i]) {
+		i++
+	}
+	if i == 0 || i == len(line) || line[i] != ':' {
+		return 0, false
+	}
+	return i, true
+}
+
+// invalidHeaderError is the error for a header line without a valid name.
+type invalidHeaderError struct {
+	data [16]byte
+	n    int
+}
+
+func newInvalidHeaderError(line []byte) error {
+	e := &invalidHeaderError{}
+	e.n = copy(e.data[:], line)
+	return e
+}
+
+func (e *invalidHeaderError) Error() string {
+	return fmt.Sprintf("invalid header line: %q", e.data[:e.n])
 }
 
 // checkHost checks the characters of a host.
@@ -264,15 +342,26 @@ func isDigit(c byte) bool {
 	return '0' <= c && c <= '9'
 }
 
-// isTokenChar reports whether c may appear in a token such as a method,
-// see RFC 9110 section 5.6.2.
+// isTokenChar reports whether c may appear in a token such as a method or
+// a header name, see RFC 9110 section 5.6.2.
 func isTokenChar(c byte) bool {
-	switch {
-	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', isDigit(c):
-		return true
-	}
-	return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+	return tokenChars[c]
 }
+
+// tokenChars tells the characters that may appear in a token.
+var tokenChars = func() (table [256]bool) {
+	for c := '0'; c <= '9'; c++ {
+		table[c] = true
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		table[c] = true
+		table[c-'a'+'A'] = true
+	}
+	for _, c := range "!#$%&'*+-.^_`|~" {
+		table[c] = true
+	}
+	return table
+}()
 
 // notHTTPError is an ErrNotHTTP that shows where the stream went wrong.
 //
@@ -295,18 +384,6 @@ func (e *notHTTPError) Error() string {
 
 func (e *notHTTPError) Unwrap() error {
 	return ErrNotHTTP
-}
-
-// hasHTTPHeaderKey reports whether the header line has the given name,
-// ignoring case.
-func hasHTTPHeaderKey(line, key []byte) bool {
-	if len(line) <= len(key) {
-		return false
-	}
-	if line[len(key)] != ':' {
-		return false
-	}
-	return bytes.EqualFold(line[:len(key)], key)
 }
 
 // readLine reads a line and returns it without its line break, like
