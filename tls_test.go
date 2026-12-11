@@ -83,6 +83,66 @@ func TestTLSHost(t *testing.T) {
 			wantErr: ErrNotFound,
 		},
 		{
+			name: "host name after a name of another type",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameListExtension(serverName(1, "other"), serverName(0, "example.org")),
+			}}),
+			want: "example.org",
+		},
+		{
+			name: "host name after an empty name of another type",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameListExtension(serverName(1, ""), serverName(0, "example.org")),
+			}}),
+			want: "example.org",
+		},
+		{
+			name: "first host name wins",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameListExtension(serverName(0, "example.org"), serverName(0, "example.com")),
+			}}),
+			want: "example.org",
+		},
+		{
+			name: "only names of another type",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameListExtension(serverName(1, "example.org"), serverName(2, "example.com")),
+				extension(21, []byte{0, 0, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'o', 'r', 'g'}),
+			}}),
+			wantErr: ErrNotFound,
+		},
+		{
+			name: "empty server name list",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameListExtension(),
+				extension(21, []byte{0, 0, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'o', 'r', 'g'}),
+			}}),
+			wantErr: ErrNotFound,
+		},
+		{
+			name: "empty server name extension",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				extension(0, nil),
+				extension(21, []byte{0, 0, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'o', 'r', 'g'}),
+			}}),
+			wantErr: ErrNotFound,
+		},
+		{
+			name: "host name longer than the list",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				extension(0, []byte{0, 5, 0, 0, 11, 'e', 'x'}),
+				extension(0x616d, []byte{'e', '.', 'o', 'r', 'g'}),
+			}}),
+			wantErr: errAny,
+		},
+		{
+			name: "host name too long",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameExtension(strings.Repeat("a", 256)),
+			}}),
+			wantErr: errAny,
+		},
+		{
 			name:    "http request",
 			hello:   []byte("GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: test\r\n\r\n"),
 			wantErr: errAny,
@@ -220,15 +280,28 @@ func extension(typ int, data []byte) []byte {
 
 // serverNameExtension returns a server_name extension holding one host name.
 func serverNameExtension(name string) []byte {
+	return serverNameListExtension(serverName(0, name))
+}
+
+// serverNameListExtension returns a server_name extension holding the given
+// entries, see serverName.
+func serverNameListExtension(entries ...[]byte) []byte {
+	list := bytes.Join(entries, nil)
+
+	var data []byte
+	data = append(data, uint16Bytes(len(list))...)
+	data = append(data, list...)
+	return extension(0, data)
+}
+
+// serverName returns an entry of the list in a server_name extension.
+// nameType 0 is host_name.
+func serverName(nameType byte, name string) []byte {
 	var entry []byte
-	entry = append(entry, 0) // name_type: host_name
+	entry = append(entry, nameType)
 	entry = append(entry, uint16Bytes(len(name))...)
 	entry = append(entry, name...)
-
-	var list []byte
-	list = append(list, uint16Bytes(len(entry))...)
-	list = append(list, entry...)
-	return extension(0, list)
+	return entry
 }
 
 func uint16Bytes(n int) []byte {
