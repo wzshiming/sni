@@ -23,6 +23,9 @@ const (
 // TLSHost returns the host name that a TLS client asks for in the
 // server_name extension of its ClientHello.
 //
+// The host name has no port, since a ClientHello does not carry one,
+// unlike the result of HTTPHost.
+//
 // It reads the first TLS record from r and nothing after it.
 // ErrNotFound is returned if the ClientHello carries no host name.
 func TLSHost(r io.Reader) (string, error) {

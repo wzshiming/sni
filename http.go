@@ -30,6 +30,12 @@ var ErrHeaderTooLarge = errors.New("http header too large")
 
 // HTTPHost returns the host from the HTTP header.
 //
+// The host is returned as the request names it, with the port if there is
+// one, as in "example.org:8080" or "[2001:db8::1]:8080". Unlike TLSHost,
+// whose result never has a port, the result may need to be split before
+// the two are compared; note that net.SplitHostPort fails on a host without
+// a port.
+//
 // If the request target is in absolute form, as in a request sent to a
 // proxy, the host is taken from it and the Host header is ignored, see
 // RFC 9112 section 3.2.2.
