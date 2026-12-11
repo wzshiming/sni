@@ -3,10 +3,19 @@ package sni
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 )
+
+// maxHTTPHeaderBytes is the size of the request line and headers
+// that HTTPHost reads before it gives up.
+const maxHTTPHeaderBytes = 64 << 10
+
+// ErrHeaderTooLarge is returned by HTTPHost when no Host header is found
+// in the first 64 KiB of the request.
+var ErrHeaderTooLarge = errors.New("http header too large")
 
 // HTTPHost returns the host from the HTTP header.
 func HTTPHost(r io.Reader) (string, error) {
@@ -22,8 +31,11 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		readerPool.Put(reader)
 	}()
 
+	// remaining is the number of bytes that may still be consumed.
+	remaining := maxHTTPHeaderBytes
+
 	// skip the request line
-	err := discardLine(reader)
+	err := discardLine(reader, &remaining)
 	if err != nil {
 		return "", err
 	}
@@ -32,13 +44,17 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		remaining -= len(line) + len("\r\n")
+		if remaining < 0 {
+			return "", ErrHeaderTooLarge
+		}
 		if isPrefix {
 			// The line does not fit in the buffer. The rest of it must be
 			// consumed here, otherwise it would be parsed as a new header.
 			if hasHTTPHeaderKey(line, key) {
 				return "", fmt.Errorf("%s header too long", string(key))
 			}
-			err = discardLine(reader)
+			err = discardLine(reader, &remaining)
 			if err != nil {
 				return "", err
 			}
@@ -74,13 +90,17 @@ func hasHTTPHeaderKey(line, key []byte) bool {
 	return bytes.Equal(bytes.ToLower(line[:len(key)]), key)
 }
 
-// discardLine reads up to and including the next line break,
-// however long the line is.
-func discardLine(reader *bufio.Reader) error {
+// discardLine reads up to and including the next line break, however long
+// the line is, as long as it does not consume more than *remaining bytes.
+func discardLine(reader *bufio.Reader, remaining *int) error {
 	for {
-		_, isPrefix, err := reader.ReadLine()
+		line, isPrefix, err := reader.ReadLine()
 		if err != nil {
 			return err
+		}
+		*remaining -= len(line) + len("\r\n")
+		if *remaining < 0 {
+			return ErrHeaderTooLarge
 		}
 		if !isPrefix {
 			return nil
