@@ -185,6 +185,66 @@ func TestHTTPHost(t *testing.T) {
 			wantErr: ErrNotHTTP,
 		},
 		{
+			name:    "absolute form",
+			request: "GET http://example.org/index.html HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "absolute form without host header",
+			request: "GET http://example.org/ HTTP/1.1\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "absolute form with port, user and query",
+			request: "GET HTTP://user:pass@example.org:8080?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.org:8080",
+		},
+		{
+			name:    "absolute form without a path",
+			request: "OPTIONS http://example.org HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "absolute form with ipv6 host",
+			request: "GET http://[2001:db8::1]:8080/ HTTP/1.1\r\n\r\n",
+			want:    "[2001:db8::1]:8080",
+		},
+		{
+			name:    "absolute form with another scheme",
+			request: "GET ftp://example.org/file HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "absolute form without an authority",
+			request: "GET file:///etc/hosts HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.com",
+		},
+		{
+			name:    "absolute form with an empty host",
+			request: "GET http://user@/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.com",
+		},
+		{
+			name:    "absolute form with a control character",
+			request: "GET http://example.org\x00.example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "absolute form without a version",
+			request: "GET http://example.org\r\nHost: example.com\r\n\r\n",
+			wantErr: ErrNotHTTP,
+		},
+		{
+			name:    "authority form is not absolute form",
+			request: "CONNECT example.org:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+			want:    "example.com:443",
+		},
+		{
+			name:    "url in the query of an origin form",
+			request: "GET /?next=http://example.org/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.com",
+		},
+		{
 			name:    "empty",
 			request: "",
 			wantErr: errAny,
@@ -282,6 +342,21 @@ func TestHTTPHostLongLines(t *testing.T) {
 			name:    "long cookie before host",
 			request: "GET / HTTP/1.1\r\nCookie: " + strings.Repeat("k=v; ", 4000) + "\r\nHost: example.org\r\n\r\n",
 			want:    "example.org",
+		},
+		{
+			name:    "absolute form with a long path",
+			request: pad("GET http://example.org/") + " HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "authority beyond the buffer",
+			request: pad("GET http://") + "example.org/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "authority up to the end of the buffer",
+			request: pad("GET http://"+strings.Repeat("a", 10)) + "/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: errAny,
 		},
 		{
 			name:    "host header itself too long",

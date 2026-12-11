@@ -29,11 +29,17 @@ const (
 var ErrHeaderTooLarge = errors.New("http header too large")
 
 // HTTPHost returns the host from the HTTP header.
+//
+// If the request target is in absolute form, as in a request sent to a
+// proxy, the host is taken from it and the Host header is ignored, see
+// RFC 9112 section 3.2.2.
 func HTTPHost(r io.Reader) (string, error) {
 	return getHTTPHeader(r, []byte("host"))
 }
 
-// getHTTPHeader returns the value of the first header with the given name.
+// getHTTPHeader returns the value of the first header with the given name,
+// or the authority of a request target in absolute form, which takes the
+// place of the Host header.
 func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 	reader := readerPool.Get().(*bufio.Reader)
 	reader.Reset(r)
@@ -45,9 +51,15 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 	// remaining is the number of bytes that may still be consumed.
 	remaining := maxHTTPHeaderBytes
 
-	err := readRequestLine(reader, &remaining)
+	authority, err := readRequestLine(reader, &remaining)
 	if err != nil {
 		return "", err
+	}
+	if authority != "" {
+		if err := checkHost(authority); err != nil {
+			return "", fmt.Errorf("%w in request target", err)
+		}
+		return authority, nil
 	}
 	for {
 		line, isPrefix, err := readLine(reader)
@@ -85,24 +97,34 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		if len(host) == 0 {
 			return "", ErrNotFound
 		}
-		// White space and control characters, a bare CR among them, are not
-		// allowed in a host. Servers reject such a request or read the host
-		// differently, so there is no host to report.
-		for _, c := range host {
-			if c <= ' ' || c == 0x7f {
-				return "", fmt.Errorf("invalid character %q in %s header", c, string(key))
-			}
+		if err := checkHost(host); err != nil {
+			return "", fmt.Errorf("%w in %s header", err, string(key))
 		}
 		return string(host), nil
 	}
 }
 
+// checkHost checks the characters of a host.
+//
+// White space and control characters, a bare CR among them, are not allowed
+// in a host. Servers reject such a request or read the host differently, so
+// there is no host to report.
+func checkHost[T string | []byte](host T) error {
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c <= ' ' || c == 0x7f {
+			return fmt.Errorf("invalid character %q", c)
+		}
+	}
+	return nil
+}
+
 // readRequestLine consumes the request line and checks that it has the form
 // "method SP request-target SP HTTP-version", see RFC 9112 section 3.
-func readRequestLine(reader *bufio.Reader, remaining *int) error {
+// If the request target is in absolute form, it returns its authority.
+func readRequestLine(reader *bufio.Reader, remaining *int) (authority string, err error) {
 	methodLength, err := readMethod(reader)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// The line may not fit in the buffer, so only its end is kept:
@@ -114,11 +136,21 @@ func readRequestLine(reader *bufio.Reader, remaining *int) error {
 	for {
 		line, isPrefix, err := readLine(reader)
 		if err != nil {
-			return err
+			return "", err
 		}
 		*remaining -= len(line) + len("\r\n")
 		if *remaining < 0 {
-			return ErrHeaderTooLarge
+			return "", ErrHeaderTooLarge
+		}
+		if lineLength == 0 {
+			// The line starts with the method, which has been checked,
+			// and the space after it.
+			a, ok := absoluteFormAuthority(line[methodLength+1:], isPrefix)
+			if !ok {
+				return "", errors.New("authority of the request target too long")
+			}
+			// The line is overwritten by the next read.
+			authority = string(a)
 		}
 		lineLength += len(line)
 		if len(line) >= len(tail) {
@@ -145,9 +177,52 @@ func readRequestLine(reader *bufio.Reader, remaining *int) error {
 	// a space and the version.
 	if lineLength < methodLength+1+1+1+httpVersionLength ||
 		!isHTTPVersion(end[len(end)-1-httpVersionLength:]) {
-		return newNotHTTPError(end)
+		return "", newNotHTTPError(end)
 	}
-	return nil
+	return authority, nil
+}
+
+// absoluteFormAuthority returns the authority of a request target in
+// absolute form, as in "http://user@example.org:8080/path", without the user
+// information: "example.org:8080". It returns nil for a target in another
+// form or without an authority.
+//
+// The target is the start of the request line after the method. If it is cut
+// off (more is true) before the end of the authority, ok is false.
+func absoluteFormAuthority(target []byte, more bool) (authority []byte, ok bool) {
+	// scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), see RFC 3986
+	i := 0
+	for ; i < len(target); i++ {
+		c := target[i]
+		isAlpha := 'a' <= c|0x20 && c|0x20 <= 'z'
+		if !isAlpha && (i == 0 || !isDigit(c) && c != '+' && c != '-' && c != '.') {
+			break
+		}
+	}
+	rest := target[i:]
+	if i == 0 || !bytes.HasPrefix(rest, []byte("://")) {
+		if more && len(rest) < len("://") {
+			// The buffer is far larger than any scheme.
+			return nil, false
+		}
+		return nil, true
+	}
+	rest = rest[len("://"):]
+
+	end := bytes.IndexAny(rest, "/?# ")
+	if end < 0 {
+		if more {
+			return nil, false
+		}
+		// The line ends in the authority, so it has no version and is
+		// rejected by the caller.
+		end = len(rest)
+	}
+	authority = rest[:end]
+	if at := bytes.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+	}
+	return authority, true
 }
 
 // readMethod checks that the stream starts with a method followed by
