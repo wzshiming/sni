@@ -116,6 +116,77 @@ func TestHTTPHost(t *testing.T) {
 	}
 }
 
+// TestHTTPHostLongLines checks lines that do not fit in the read buffer.
+// The part of such a line that follows the first buffer must not be parsed
+// as a header of its own.
+func TestHTTPHostLongLines(t *testing.T) {
+	const bufSize = 4096 // default size of bufio.Reader
+	pad := func(prefix string) string {
+		return prefix + strings.Repeat("a", bufSize-len(prefix))
+	}
+	tests := []struct {
+		name    string
+		request string
+		want    string
+		wantErr error
+	}{
+		{
+			name:    "host in the tail of a long header",
+			request: "GET / HTTP/1.1\r\n" + pad("X-Pad: ") + "host: evil.example\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "host in the tail of a long request line",
+			request: pad("GET /") + "host:evil.example\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "host in the tail of a very long header",
+			request: "GET / HTTP/1.1\r\n" + pad("X-Pad: ") + pad("") + pad("") + "host: evil.example\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "long header without host",
+			request: "GET / HTTP/1.1\r\n" + pad("X-Pad: ") + "host: evil.example\r\n\r\n",
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "long header ending at the buffer boundary",
+			request: "GET / HTTP/1.1\r\n" + pad("X-Pad: ") + "\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "long header ending one byte before the buffer boundary",
+			request: "GET / HTTP/1.1\r\n" + pad("X-Pad: ")[1:] + "\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "long cookie before host",
+			request: "GET / HTTP/1.1\r\nCookie: " + strings.Repeat("k=v; ", 4000) + "\r\nHost: example.org\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "host header itself too long",
+			request: "GET / HTTP/1.1\r\n" + pad("Host: ") + "a.example.org\r\nHost: example.org\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "truncated long header",
+			request: "GET / HTTP/1.1\r\n" + pad("X-Pad: ") + "aaaa",
+			wantErr: errAny,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := HTTPHost(strings.NewReader(tt.request))
+			checkResult(t, got, err, tt.want, tt.wantErr)
+
+			got, err = HTTPHost(iotest.OneByteReader(strings.NewReader(tt.request)))
+			checkResult(t, got, err, tt.want, tt.wantErr)
+		})
+	}
+}
+
 // TestHTTPHostClient checks the request sent by a real HTTP client.
 func TestHTTPHostClient(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
