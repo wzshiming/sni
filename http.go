@@ -79,7 +79,8 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 	}
 }
 
-// hasHTTPHeaderKey reports whether the header line has the given lower case name.
+// hasHTTPHeaderKey reports whether the header line has the given name,
+// ignoring case.
 func hasHTTPHeaderKey(line, key []byte) bool {
 	if len(line) <= len(key) {
 		return false
@@ -87,7 +88,7 @@ func hasHTTPHeaderKey(line, key []byte) bool {
 	if line[len(key)] != ':' {
 		return false
 	}
-	return bytes.Equal(bytes.ToLower(line[:len(key)]), key)
+	return bytes.EqualFold(line[:len(key)], key)
 }
 
 // discardLine reads up to and including the next line break, however long
