@@ -1,40 +1,236 @@
 package sni
 
 import (
-	"context"
+	"bytes"
+	"crypto/tls"
 	"net"
-	"net/http"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 func TestTLSHost(t *testing.T) {
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	want := "example.org"
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		name, err := TLSHost(conn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if name != want {
-			t.Errorf("want %q, got %q", want, name)
-		}
-		conn.Close()
-	}()
-	cli := http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return net.Dial(network, listener.Addr().String())
-			},
+	// extensions that commonly surround server_name
+	var (
+		supportedVersions    = extension(43, []byte{2, 0x03, 0x04})
+		alpn                 = extension(16, []byte{0, 3, 2, 'h', '2'})
+		extendedMasterSecret = extension(23, nil)
+		padding              = extension(21, make([]byte, 300))
+	)
+	longName := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+
+	tests := []struct {
+		name  string
+		hello []byte
+		want  string
+		// wantErr is matched with errors.Is; errAny matches any error.
+		wantErr error
+	}{
+		{
+			name:  "basic",
+			hello: clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org")}}),
+			want:  "example.org",
+		},
+		{
+			name: "server name after other extensions",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				supportedVersions, extendedMasterSecret, padding, alpn, serverNameExtension("example.org"),
+			}}),
+			want: "example.org",
+		},
+		{
+			name: "server name before other extensions",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameExtension("example.org"), supportedVersions, extendedMasterSecret, padding, alpn,
+			}}),
+			want: "example.org",
+		},
+		{
+			name: "with session id",
+			hello: clientHello(helloSpec{
+				sessionID:  make([]byte, 32),
+				extensions: [][]byte{supportedVersions, serverNameExtension("example.org")},
+			}),
+			want: "example.org",
+		},
+		{
+			name: "with the longest session id",
+			hello: clientHello(helloSpec{
+				sessionID:  make([]byte, 255),
+				extensions: [][]byte{serverNameExtension("example.org")},
+			}),
+			want: "example.org",
+		},
+		{
+			name:  "longest name",
+			hello: clientHello(helloSpec{extensions: [][]byte{serverNameExtension(longName)}}),
+			want:  longName,
+		},
+		{
+			name:    "no server name extension",
+			hello:   clientHello(helloSpec{extensions: [][]byte{supportedVersions, padding, alpn}}),
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "empty extensions",
+			hello:   clientHello(helloSpec{}),
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "empty server name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("")}}),
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "http request",
+			hello:   []byte("GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: test\r\n\r\n"),
+			wantErr: errAny,
+		},
+		{
+			name:    "empty",
+			hello:   nil,
+			wantErr: errAny,
 		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TLSHost(bytes.NewReader(tt.hello))
+			checkResult(t, got, err, tt.want, tt.wantErr)
 
-	cli.Get("https://" + want)
+			// The result must not depend on how the stream is chunked.
+			got, err = TLSHost(iotest.OneByteReader(bytes.NewReader(tt.hello)))
+			checkResult(t, got, err, tt.want, tt.wantErr)
+		})
+	}
+}
+
+// TestTLSHostTruncated checks that every incomplete ClientHello is an error.
+func TestTLSHostTruncated(t *testing.T) {
+	name := "example.org"
+	hello := clientHello(helloSpec{
+		sessionID:  make([]byte, 32),
+		extensions: [][]byte{extension(23, nil), serverNameExtension(name)},
+	})
+	if !bytes.HasSuffix(hello, []byte(name)) {
+		t.Fatal("the server name must be at the end of the hello")
+	}
+	for n := 0; n < len(hello); n++ {
+		got, err := TLSHost(bytes.NewReader(hello[:n]))
+		if err == nil {
+			t.Fatalf("truncated to %d of %d bytes: want error, got host %q", n, len(hello), got)
+		}
+	}
+}
+
+// TestTLSHostClient checks the ClientHello sent by crypto/tls.
+func TestTLSHostClient(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *tls.Config
+		want   string
+	}{
+		{
+			name:   "default",
+			config: &tls.Config{ServerName: "example.org"},
+			want:   "example.org",
+		},
+		{
+			name:   "tls 1.2",
+			config: &tls.Config{ServerName: "example.org", MaxVersion: tls.VersionTLS12},
+			want:   "example.org",
+		},
+		{
+			name:   "alpn",
+			config: &tls.Config{ServerName: "example.org", NextProtos: []string{"h2", "http/1.1"}},
+			want:   "example.org",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer client.Close()
+				// The handshake fails once the server side is closed.
+				tls.Client(client, tt.config).Handshake()
+			}()
+
+			server.SetReadDeadline(time.Now().Add(10 * time.Second))
+			got, err := TLSHost(server)
+			server.Close()
+			<-done
+
+			checkResult(t, got, err, tt.want, nil)
+		})
+	}
+}
+
+// helloSpec describes the ClientHello built by clientHello.
+type helloSpec struct {
+	sessionID []byte
+	// cipherSuites is the number of cipher suites, 2 if zero.
+	cipherSuites int
+	extensions   [][]byte
+}
+
+// clientHello returns a TLS record holding a ClientHello.
+func clientHello(spec helloSpec) []byte {
+	if spec.cipherSuites == 0 {
+		spec.cipherSuites = 2
+	}
+
+	var body []byte
+	body = append(body, 0x03, 0x03)          // legacy_version
+	body = append(body, make([]byte, 32)...) // random
+	body = append(body, byte(len(spec.sessionID)))
+	body = append(body, spec.sessionID...)
+	body = append(body, uint16Bytes(spec.cipherSuites*2)...)
+	for i := 0; i < spec.cipherSuites; i++ {
+		body = append(body, 0x13, byte(i))
+	}
+	body = append(body, 1, 0) // compression methods: null
+	extensions := bytes.Join(spec.extensions, nil)
+	body = append(body, uint16Bytes(len(extensions))...)
+	body = append(body, extensions...)
+
+	var handshake []byte
+	handshake = append(handshake, 0x01) // client_hello
+	handshake = append(handshake, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+	handshake = append(handshake, body...)
+
+	var record []byte
+	record = append(record, 0x16, 0x03, 0x01) // handshake, legacy_record_version
+	record = append(record, uint16Bytes(len(handshake))...)
+	record = append(record, handshake...)
+	return record
+}
+
+// extension returns a TLS extension.
+func extension(typ int, data []byte) []byte {
+	var ext []byte
+	ext = append(ext, uint16Bytes(typ)...)
+	ext = append(ext, uint16Bytes(len(data))...)
+	ext = append(ext, data...)
+	return ext
+}
+
+// serverNameExtension returns a server_name extension holding one host name.
+func serverNameExtension(name string) []byte {
+	var entry []byte
+	entry = append(entry, 0) // name_type: host_name
+	entry = append(entry, uint16Bytes(len(name))...)
+	entry = append(entry, name...)
+
+	var list []byte
+	list = append(list, uint16Bytes(len(entry))...)
+	list = append(list, entry...)
+	return extension(0, list)
+}
+
+func uint16Bytes(n int) []byte {
+	return []byte{byte(n >> 8), byte(n)}
 }
