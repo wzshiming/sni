@@ -141,7 +141,7 @@ func benchRequest(first string) string {
 
 // benchClientHello returns the record with the ClientHello that crypto/tls
 // sends for serverName.
-func benchClientHello(b *testing.B, serverName string) []byte {
+func benchClientHello(b testing.TB, serverName string) []byte {
 	client, server := net.Pipe()
 	defer server.Close()
 

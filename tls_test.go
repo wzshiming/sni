@@ -547,3 +547,175 @@ func serverName(nameType byte, name string) []byte {
 func uint16Bytes(n int) []byte {
 	return []byte{byte(n >> 8), byte(n)}
 }
+
+// TestTLSHostFragmented checks a ClientHello that is spread over several
+// records, split at every byte.
+func TestTLSHostFragmented(t *testing.T) {
+	hello := clientHello(helloSpec{
+		sessionID:  make([]byte, 32),
+		extensions: [][]byte{extension(23, nil), serverNameExtension("example.org"), extension(21, make([]byte, 8))},
+	})
+	message := hello[recordHeaderLength:]
+
+	for i := 1; i < len(message); i++ {
+		input := join(record(message[:i]), record(message[i:]))
+		got, err := TLSHost(bytes.NewReader(input))
+		checkResult(t, got, err, "example.org", nil)
+	}
+
+	// one byte per record
+	var records [][]byte
+	for i := range message {
+		records = append(records, record(message[i:i+1]))
+	}
+	input := join(records...)
+	r := &blockingReader{r: bytes.NewReader(append(input, "data after the client hello"...))}
+	got, err := TLSHost(r)
+	checkResult(t, got, err, "example.org", nil)
+	if r.blocked {
+		t.Error("read past the end of the client hello")
+	}
+
+	// nothing after the last record is read
+	rc := &readCounter{r: bytes.NewReader(append(join(record(message[:10]), record(message[10:])), "more"...))}
+	got, err = TLSHost(rc)
+	checkResult(t, got, err, "example.org", nil)
+	if want := 2*recordHeaderLength + len(message); rc.bytes != want {
+		t.Errorf("want %d bytes read, got %d", want, rc.bytes)
+	}
+}
+
+// TestTLSHostFragmentedClient checks the ClientHello of crypto/tls split
+// into records of a few sizes.
+func TestTLSHostFragmentedClient(t *testing.T) {
+	hello := benchClientHello(t, "example.org")
+	message := hello[recordHeaderLength:]
+	for _, size := range []int{1, 3, 4, 5, 100, 512} {
+		var records [][]byte
+		for rest := message; len(rest) > 0; {
+			n := size
+			if n > len(rest) {
+				n = len(rest)
+			}
+			records = append(records, record(rest[:n]))
+			rest = rest[n:]
+		}
+		got, err := TLSHost(bytes.NewReader(join(records...)))
+		if err != nil {
+			t.Fatalf("records of %d bytes: %v", size, err)
+		}
+		if got != "example.org" {
+			t.Fatalf("records of %d bytes: want %q, got %q", size, "example.org", got)
+		}
+	}
+}
+
+// TestTLSHostFragmentedInvalid checks records that must not follow the
+// first part of a ClientHello.
+func TestTLSHostFragmentedInvalid(t *testing.T) {
+	hello := clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org")}})
+	message := hello[recordHeaderLength:]
+	first := record(message[:20])
+	rest := message[20:]
+
+	tests := []struct {
+		name  string
+		input []byte
+	}{
+		{name: "end of stream", input: first},
+		{name: "truncated record header", input: join(first, []byte{0x16, 0x03})},
+		{name: "truncated record", input: join(first, record(rest)[:10])},
+		{name: "alert record", input: join(first, []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28})},
+		{name: "change cipher spec record", input: join(first, []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}, record(rest))},
+		{name: "not version 3", input: join(first, []byte{0x16, 0x02, 0x00}, uint16Bytes(len(rest)), rest)},
+		{name: "empty record", input: join(first, record(nil), record(rest))},
+		{name: "record too long", input: join(first, []byte{0x16, 0x03, 0x03}, uint16Bytes(maxRecordLength+1))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TLSHost(bytes.NewReader(tt.input))
+			checkResult(t, got, err, "", errAny)
+			if errors.Is(err, ErrNotTLS) {
+				t.Errorf("want an error other than ErrNotTLS, got %v", err)
+			}
+		})
+	}
+}
+
+// TestTLSHostFragmentedType checks that a first record that does not start
+// a ClientHello is rejected without waiting for the rest of the message.
+func TestTLSHostFragmentedType(t *testing.T) {
+	// a ServerHello that claims to be longer than its record
+	input := record([]byte{0x02, 0x00, 0x01, 0x00})
+	r := &blockingReader{r: bytes.NewReader(input)}
+	got, err := TLSHost(r)
+	checkResult(t, got, err, "", errAny)
+	if r.blocked {
+		t.Error("waited for the rest of a message that is not a client hello")
+	}
+}
+
+// TestTLSHostClientHelloTooLong checks the limit on the length of
+// a ClientHello that is put together from records.
+func TestTLSHostClientHelloTooLong(t *testing.T) {
+	// The handshake header claims more than the limit: rejected after the
+	// first record.
+	header := []byte{0x01, 0x01, 0x00, 0x00}
+	r := &blockingReader{r: bytes.NewReader(record(header))}
+	got, err := TLSHost(r)
+	checkResult(t, got, err, "", errAny)
+	if r.blocked {
+		t.Error("waited for a client hello longer than the limit")
+	}
+
+	// The records add up to more than the limit: rejected before the
+	// record that would exceed it is read.
+	header = []byte{0x01, 0x00, 0xff, 0xff}
+	full := make([]byte, maxRecordLength)
+	input := join(record(header), record(full), record(full), record(full), []byte{0x16, 0x03, 0x03}, uint16Bytes(maxRecordLength))
+	r = &blockingReader{r: bytes.NewReader(input)}
+	got, err = TLSHost(r)
+	checkResult(t, got, err, "", errAny)
+	if r.blocked {
+		t.Error("tried to read the record past the limit")
+	}
+
+	// The longest ClientHello is fine.
+	padded := func(n int) []byte {
+		return clientHello(helloSpec{extensions: [][]byte{
+			serverNameExtension("example.org"),
+			extension(21, make([]byte, n)),
+		}})[recordHeaderLength:]
+	}
+	message := padded(maxClientHelloLength - len(padded(0)))
+	if len(message) != maxClientHelloLength {
+		t.Fatalf("want a client hello of %d bytes, got %d", maxClientHelloLength, len(message))
+	}
+	var records [][]byte
+	for rest := message; len(rest) > 0; {
+		n := maxRecordLength
+		if n > len(rest) {
+			n = len(rest)
+		}
+		records = append(records, record(rest[:n]))
+		rest = rest[n:]
+	}
+	got, err = TLSHost(bytes.NewReader(join(records...)))
+	checkResult(t, got, err, "example.org", nil)
+}
+
+// TestTLSHostMessageShorterThanRecord checks that only the ClientHello is
+// parsed when its record holds more than the message.
+func TestTLSHostMessageShorterThanRecord(t *testing.T) {
+	withoutExtensions := clientHello(helloSpec{noExtensions: true})[recordHeaderLength:]
+	serverName := serverNameExtension("example.org")
+	// The extensions follow the message in the same record.
+	content := join(withoutExtensions, uint16Bytes(len(serverName)), serverName)
+	got, err := TLSHost(bytes.NewReader(record(content)))
+	checkResult(t, got, err, "", ErrNotFound)
+}
+
+// record returns a handshake record holding content.
+func record(content []byte) []byte {
+	return join([]byte{0x16, 0x03, 0x03}, uint16Bytes(len(content)), content)
+}
