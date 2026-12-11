@@ -122,18 +122,19 @@ func skipExtensionBlock(r io.Reader, tmp []byte) error {
 	}
 
 	cipherListLength := number(tmp[sessionIDLength:])
-	if cipherListLength > len(tmp)-1 {
-		return fmt.Errorf("cipher list too long: %d", cipherListLength)
-	}
-	err = skip(r, cipherListLength+1, tmp)
+	err = skip(r, cipherListLength, tmp)
 	if err != nil {
-		return fmt.Errorf("cipher list: %w", err)
+		return fmt.Errorf("cipher list: %d: %w", cipherListLength, err)
 	}
 
-	compressionLength := int(tmp[cipherListLength])
-	err = skip(r, compressionLength, tmp)
+	_, err = io.ReadFull(r, tmp[:1])
 	if err != nil {
 		return fmt.Errorf("compression length: %w", err)
+	}
+	compressionLength := int(tmp[0])
+	err = skip(r, compressionLength, tmp)
+	if err != nil {
+		return fmt.Errorf("compression methods: %w", err)
 	}
 
 	return nil

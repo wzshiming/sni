@@ -63,6 +63,22 @@ func TestTLSHost(t *testing.T) {
 			want: "example.org",
 		},
 		{
+			name: "many cipher suites",
+			hello: clientHello(helloSpec{
+				cipherSuites: 150,
+				extensions:   [][]byte{serverNameExtension("example.org")},
+			}),
+			want: "example.org",
+		},
+		{
+			name: "as many cipher suites as fit in a record",
+			hello: clientHello(helloSpec{
+				cipherSuites: 8000,
+				extensions:   [][]byte{serverNameExtension("example.org")},
+			}),
+			want: "example.org",
+		},
+		{
 			name:  "longest name",
 			hello: clientHello(helloSpec{extensions: [][]byte{serverNameExtension(longName)}}),
 			want:  longName,
@@ -190,7 +206,7 @@ func clientHello(spec helloSpec) []byte {
 	body = append(body, spec.sessionID...)
 	body = append(body, uint16Bytes(spec.cipherSuites*2)...)
 	for i := 0; i < spec.cipherSuites; i++ {
-		body = append(body, 0x13, byte(i))
+		body = append(body, uint16Bytes(0x1300+i)...)
 	}
 	body = append(body, 1, 0) // compression methods: null
 	extensions := bytes.Join(spec.extensions, nil)
