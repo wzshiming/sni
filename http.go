@@ -75,6 +75,14 @@ func getHTTPHeader(r io.Reader, key []byte) (string, error) {
 		if len(host) == 0 {
 			return "", ErrNotFound
 		}
+		// White space and control characters, a bare CR among them, are not
+		// allowed in a host. Servers reject such a request or read the host
+		// differently, so there is no host to report.
+		for _, c := range host {
+			if c <= ' ' || c == 0x7f {
+				return "", fmt.Errorf("invalid character %q in %s header", c, string(key))
+			}
+		}
 		return string(host), nil
 	}
 }

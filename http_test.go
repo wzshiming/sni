@@ -85,6 +85,46 @@ func TestHTTPHost(t *testing.T) {
 			wantErr: ErrNotFound,
 		},
 		{
+			name:    "bare CR in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org\rexample.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "NUL in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org\x00.example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "DEL in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org\x7f\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "space in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "tab in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org\texample.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "invalid host is not skipped",
+			request: "GET / HTTP/1.1\r\nHost: example.org example.com\r\nHost: example.net\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "ipv6 host",
+			request: "GET / HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\n\r\n",
+			want:    "[2001:db8::1]:8080",
+		},
+		{
+			name:    "non-ASCII host",
+			request: "GET / HTTP/1.1\r\nHost: b\xc3\xbccher.example\r\n\r\n",
+			want:    "b\xc3\xbccher.example",
+		},
+		{
 			name:    "http2 preface",
 			request: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
 			wantErr: ErrNotFound,
