@@ -299,6 +299,68 @@ func TestTLSHostRecordLength(t *testing.T) {
 	}
 }
 
+// TestTLSHostReads checks how the stream is consumed: one read for the
+// record header, one for the record, and nothing after the record.
+func TestTLSHostReads(t *testing.T) {
+	var extensions [][]byte
+	for i := 0; i < 15; i++ {
+		extensions = append(extensions, extension(0x1000+i, make([]byte, 8)))
+	}
+	extensions = append(extensions, serverNameExtension("example.org"), extension(21, make([]byte, 100)))
+	hello := clientHello(helloSpec{extensions: extensions})
+	stream := append(append([]byte{}, hello...), "data after the client hello"...)
+
+	r := &readCounter{r: bytes.NewReader(stream)}
+	got, err := TLSHost(r)
+	checkResult(t, got, err, "example.org", nil)
+	if r.calls != 2 {
+		t.Errorf("want 2 calls of Read, got %d", r.calls)
+	}
+	if r.bytes != len(hello) {
+		t.Errorf("want the %d bytes of the record read, got %d", len(hello), r.bytes)
+	}
+}
+
+// TestTLSHostRecordTooLong checks that a record longer than TLS allows is
+// rejected by its header.
+func TestTLSHostRecordTooLong(t *testing.T) {
+	header := append([]byte{0x16, 0x03, 0x01}, uint16Bytes(maxRecordLength+1)...)
+	r := &blockingReader{r: bytes.NewReader(header)}
+	got, err := TLSHost(r)
+	checkResult(t, got, err, "", errAny)
+	if r.blocked {
+		t.Error("tried to read the record")
+	}
+
+	// the longest record is fine
+	padded := func(n int) []byte {
+		return clientHello(helloSpec{extensions: [][]byte{
+			serverNameExtension("example.org"),
+			extension(21, make([]byte, n)),
+		}})
+	}
+	hello := padded(recordHeaderLength + maxRecordLength - len(padded(0)))
+	if len(hello) != recordHeaderLength+maxRecordLength {
+		t.Fatalf("want a record of %d bytes, got %d", maxRecordLength, len(hello)-recordHeaderLength)
+	}
+	got, err = TLSHost(bytes.NewReader(hello))
+	checkResult(t, got, err, "example.org", nil)
+}
+
+// readCounter counts the calls of Read and the bytes they return.
+type readCounter struct {
+	r     io.Reader
+	calls int
+	bytes int
+}
+
+func (c *readCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.calls++
+	c.bytes += n
+	return n, err
+}
+
 // TestTLSHostTruncated checks that every incomplete ClientHello is an error.
 func TestTLSHostTruncated(t *testing.T) {
 	name := "example.org"

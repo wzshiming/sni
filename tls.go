@@ -3,238 +3,225 @@ package sni
 import (
 	"fmt"
 	"io"
+	"sync"
 )
 
-// TLSHost returns the TLS host
-func TLSHost(r io.Reader) (string, error) {
-	const (
-		byteLen = 257
-	)
+const (
+	recordHeaderLength = 5
+	// maxRecordLength is the longest a record may be, see RFC 8446 section 5.1.
+	maxRecordLength = 1 << 14
 
-	var data [byteLen]byte
-	tmp := data[:]
-	recordLength, err := readRecordHeader(r, tmp)
-	if err != nil {
-		return "", fmt.Errorf("record header: %w", err)
-	}
+	recordTypeHandshake      = 0x16
+	handshakeTypeClientHello = 0x01
+	extensionTypeServerName  = 0
+	nameTypeHostName         = 0
 
-	// The client hello ends where the record ends,
-	// what follows on the stream is not part of it.
-	record := &io.LimitedReader{R: r, N: int64(recordLength)}
-	r = record
+	// maxHostNameLength is the length of the longest DNS name.
+	maxHostNameLength = 255
+)
 
-	err = skipExtensionBlock(r, tmp)
-	if err == nil && record.N == 0 {
-		// a client hello without extensions
-		err = ErrNotFound
-	}
-	if err != nil {
-		return "", fmt.Errorf("extension block: %w", err)
-	}
-	extensionLength, err := findServerNameExtension(r, tmp)
-	if err != nil {
-		return "", fmt.Errorf("extensions: %w", err)
-	}
-	name, err := readHostName(r, extensionLength, tmp)
-	if err != nil {
-		return "", fmt.Errorf("server name: %w", err)
-	}
-	return name, nil
-}
-
-// findServerNameExtension skips the extensions in front of the server_name
-// extension and returns the length of its data.
-func findServerNameExtension(r io.Reader, tmp []byte) (int, error) {
-	const (
-		typeServerName = 0
-	)
-
-	_, err := io.ReadFull(r, tmp[:2])
-	if err != nil {
-		return 0, fmt.Errorf("failed to read length: %w", err)
-	}
-	blockLength := number(tmp[:2])
-	for length := 0; length < blockLength; {
-		// type and length of the extension
-		_, err = io.ReadFull(r, tmp[:4])
-		if err != nil {
-			return 0, fmt.Errorf("failed to read extension header: %w", err)
-		}
-		extensionType := number(tmp[:2])
-		extensionLength := number(tmp[2:4])
-
-		length += extensionLength + 4
-		if length > blockLength {
-			return 0, fmt.Errorf("extension %d exceeds the extensions by %d bytes", extensionType, length-blockLength)
-		}
-		if extensionType == typeServerName {
-			return extensionLength, nil
-		}
-
-		err = skip(r, extensionLength, tmp)
-		if err != nil {
-			return 0, fmt.Errorf("failed to skip extension %d: %d: %w", extensionType, extensionLength, err)
-		}
-	}
-	return 0, ErrNotFound
-}
-
-// readHostName returns the first host name in a server_name extension
-// whose data has the given length:
+// TLSHost returns the host name that a TLS client asks for in the
+// server_name extension of its ClientHello.
 //
-//	uint16 length of the list
-//	list of
-//	    uint8  name type, 0 for a host name
-//	    uint16 length of the name
-//	    name
-func readHostName(r io.Reader, extensionLength int, tmp []byte) (string, error) {
-	const (
-		nameTypeHostName = 0
-		// a DNS name is at most 255 bytes long
-		maxHostNameLength = 255
-	)
+// It reads the first TLS record from r and nothing after it.
+// ErrNotFound is returned if the ClientHello carries no host name.
+func TLSHost(r io.Reader) (string, error) {
+	buf := recordPool.Get().(*[]byte)
+	defer recordPool.Put(buf)
 
-	if extensionLength == 0 {
+	record, err := readRecord(r, buf)
+	if err != nil {
+		return "", err
+	}
+	return parseClientHello(record)
+}
+
+// recordPool is a pool of buffers that hold a record.
+var recordPool = &sync.Pool{
+	New: func() interface{} {
+		// enough for the client hello of the common clients
+		buf := make([]byte, 2048)
+		return &buf
+	},
+}
+
+// readRecord reads a handshake record from r into buf, which is replaced by
+// a larger one if the record does not fit, and returns the record's content.
+func readRecord(r io.Reader, buf *[]byte) ([]byte, error) {
+	header := (*buf)[:recordHeaderLength]
+
+	// Check the record header before asking for the rest of the record:
+	// a peer that speaks another protocol may have sent fewer bytes than that
+	// and be waiting for an answer, so reading more would block.
+	n, err := io.ReadAtLeast(r, header, 1)
+	if err != nil {
+		return nil, fmt.Errorf("record header: %w", err)
+	}
+	if header[0] != recordTypeHandshake {
+		return nil, fmt.Errorf("not a TLS handshake: %q", header[:n])
+	}
+	if n < recordHeaderLength {
+		m, err := io.ReadFull(r, header[n:])
+		n += m
+		if err != nil {
+			return nil, fmt.Errorf("record header: %q: %w", header[:n], err)
+		}
+	}
+	if header[1] != 0x03 {
+		return nil, fmt.Errorf("not a TLS handshake: %q", header[:n])
+	}
+
+	length := int(header[3])<<8 | int(header[4])
+	if length > maxRecordLength {
+		return nil, fmt.Errorf("record too long: %d", length)
+	}
+	if length > len(*buf) {
+		*buf = make([]byte, length)
+	}
+	record := (*buf)[:length]
+	n, err = io.ReadFull(r, record)
+	if err != nil {
+		return nil, fmt.Errorf("record: read %d of %d bytes: %w", n, length, err)
+	}
+	return record, nil
+}
+
+// parseClientHello returns the host name in a record holding a ClientHello.
+func parseClientHello(record []byte) (string, error) {
+	p := parser(record)
+
+	handshakeType, ok := p.uint8()
+	if !ok {
+		return "", malformed("empty record")
+	}
+	if handshakeType != handshakeTypeClientHello {
+		return "", fmt.Errorf("not a client hello: handshake type %d", handshakeType)
+	}
+
+	// length of the handshake message, version, random
+	if !p.skip(3 + 2 + 32) {
+		return "", malformed("too short")
+	}
+	if _, ok = p.vector8(); !ok {
+		return "", malformed("session id")
+	}
+	if _, ok = p.vector16(); !ok {
+		return "", malformed("cipher suites")
+	}
+	if _, ok = p.vector8(); !ok {
+		return "", malformed("compression methods")
+	}
+
+	if len(p) == 0 {
+		// a client hello without extensions
 		return "", ErrNotFound
 	}
-	if extensionLength < 2 {
-		return "", fmt.Errorf("extension too short: %d", extensionLength)
+	extensions, ok := p.vector16()
+	if !ok {
+		return "", malformed("extensions")
 	}
-	_, err := io.ReadFull(r, tmp[:2])
-	if err != nil {
-		return "", fmt.Errorf("failed to read list length: %w", err)
-	}
-	remaining := number(tmp[:2])
-	if remaining > extensionLength-2 {
-		return "", fmt.Errorf("list exceeds the extension by %d bytes", remaining-(extensionLength-2))
-	}
-
-	for remaining > 0 {
-		if remaining < 3 {
-			return "", fmt.Errorf("list entry too short: %d", remaining)
+	for len(extensions) > 0 {
+		extensionType, ok := extensions.uint16()
+		if !ok {
+			return "", malformed("extension type")
 		}
-		_, err = io.ReadFull(r, tmp[:3])
-		if err != nil {
-			return "", fmt.Errorf("failed to read list entry: %w", err)
+		data, ok := extensions.vector16()
+		if !ok {
+			return "", malformed(fmt.Sprintf("extension %d", extensionType))
 		}
-		nameType := tmp[0]
-		nameLength := number(tmp[1:3])
-
-		remaining -= 3
-		if nameLength > remaining {
-			return "", fmt.Errorf("name exceeds the list by %d bytes", nameLength-remaining)
+		if extensionType == extensionTypeServerName {
+			return parseServerName(data)
 		}
-		remaining -= nameLength
-
-		if nameType != nameTypeHostName {
-			err = skip(r, nameLength, tmp)
-			if err != nil {
-				return "", fmt.Errorf("failed to skip name of type %d: %w", nameType, err)
-			}
-			continue
-		}
-
-		if nameLength == 0 {
-			return "", ErrNotFound
-		}
-		if nameLength > maxHostNameLength {
-			return "", fmt.Errorf("host name too long: %d", nameLength)
-		}
-		_, err = io.ReadFull(r, tmp[:nameLength])
-		if err != nil {
-			return "", fmt.Errorf("failed to read host name: %w", err)
-		}
-		return string(tmp[:nameLength]), nil
 	}
 	return "", ErrNotFound
 }
 
-// readRecordHeader reads the header of a handshake record
-// and returns the length of the record.
-func readRecordHeader(r io.Reader, tmp []byte) (int, error) {
-	const (
-		recordHeaderLength = 5
-	)
-
-	// Check the record header before asking for the rest of the client hello:
-	// a peer that speaks another protocol may have sent fewer bytes than that
-	// and be waiting for an answer, so reading more would block.
-	n, err := io.ReadAtLeast(r, tmp[:recordHeaderLength], 1)
-	if err != nil {
-		return 0, err
+// parseServerName returns the first host name in the data of a server_name
+// extension, which is a list of names that each have a type.
+func parseServerName(data parser) (string, error) {
+	if len(data) == 0 {
+		return "", ErrNotFound
 	}
-	if tmp[0] != 0x16 {
-		return 0, fmt.Errorf("not a TLS handshake: %q", tmp[:n])
+	names, ok := data.vector16()
+	if !ok {
+		return "", malformed("server name list")
 	}
-	if n < recordHeaderLength {
-		m, err := io.ReadFull(r, tmp[n:recordHeaderLength])
-		n += m
-		if err != nil {
-			return 0, fmt.Errorf("%q: %w", tmp[:n], err)
+	for len(names) > 0 {
+		nameType, ok := names.uint8()
+		if !ok {
+			return "", malformed("server name type")
 		}
+		name, ok := names.vector16()
+		if !ok {
+			return "", malformed("server name")
+		}
+		if nameType != nameTypeHostName {
+			continue
+		}
+
+		if len(name) == 0 {
+			return "", ErrNotFound
+		}
+		if len(name) > maxHostNameLength {
+			return "", fmt.Errorf("host name too long: %d", len(name))
+		}
+		return string(name), nil
 	}
-	if tmp[1] != 0x03 {
-		return 0, fmt.Errorf("not a TLS handshake: %q", tmp[:n])
-	}
-	return number(tmp[3:]), nil
+	return "", ErrNotFound
 }
 
-// skipExtensionBlock skips the extension block
-func skipExtensionBlock(r io.Reader, tmp []byte) error {
-	const (
-		sessionIDOffset = 38
-	)
-
-	n, err := io.ReadFull(r, tmp[:sessionIDOffset+1])
-	if err != nil {
-		return fmt.Errorf("client hello: %q: %w", tmp[:n], err)
-	}
-	if tmp[0] != 0x01 {
-		return fmt.Errorf("not a client hello: handshake type %d", tmp[0])
-	}
-
-	sessionIDLength := int(tmp[sessionIDOffset])
-	_, err = io.ReadFull(r, tmp[:sessionIDLength+2])
-	if err != nil {
-		return fmt.Errorf("session id: %w", err)
-	}
-
-	cipherListLength := number(tmp[sessionIDLength:])
-	err = skip(r, cipherListLength, tmp)
-	if err != nil {
-		return fmt.Errorf("cipher list: %d: %w", cipherListLength, err)
-	}
-
-	_, err = io.ReadFull(r, tmp[:1])
-	if err != nil {
-		return fmt.Errorf("compression length: %w", err)
-	}
-	compressionLength := int(tmp[0])
-	err = skip(r, compressionLength, tmp)
-	if err != nil {
-		return fmt.Errorf("compression methods: %w", err)
-	}
-
-	return nil
+func malformed(what string) error {
+	return fmt.Errorf("malformed client hello: %s", what)
 }
 
-func skip(r io.Reader, n int, buf []byte) error {
-	for n > 0 {
-		chunkSize := n
-		if chunkSize > len(buf) {
-			chunkSize = len(buf)
-		}
-		m, err := io.ReadFull(r, buf[:chunkSize])
-		if err != nil {
-			return err
-		}
-		n -= m
+// parser consumes the fields of a TLS structure from the front of a slice.
+// Its methods report false, and consume nothing, if the slice is too short.
+type parser []byte
+
+func (p *parser) skip(n int) bool {
+	if len(*p) < n {
+		return false
 	}
-	return nil
+	*p = (*p)[n:]
+	return true
 }
 
-func number(data []byte) int {
-	b1 := int(data[0])
-	b2 := int(data[1])
-	return (b1 << 8) + b2
+func (p *parser) uint8() (int, bool) {
+	b := *p
+	if len(b) < 1 {
+		return 0, false
+	}
+	*p = b[1:]
+	return int(b[0]), true
+}
+
+func (p *parser) uint16() (int, bool) {
+	b := *p
+	if len(b) < 2 {
+		return 0, false
+	}
+	*p = b[2:]
+	return int(b[0])<<8 | int(b[1]), true
+}
+
+// vector8 consumes a field that is preceded by its length in one byte.
+func (p *parser) vector8() (parser, bool) {
+	rest := *p
+	n, ok := rest.uint8()
+	if !ok || len(rest) < n {
+		return nil, false
+	}
+	*p = rest[n:]
+	return rest[:n], true
+}
+
+// vector16 consumes a field that is preceded by its length in two bytes.
+func (p *parser) vector16() (parser, bool) {
+	rest := *p
+	n, ok := rest.uint16()
+	if !ok || len(rest) < n {
+		return nil, false
+	}
+	*p = rest[n:]
+	return rest[:n], true
 }
