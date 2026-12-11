@@ -30,6 +30,8 @@ func FuzzHTTPHost(f *testing.F) {
 	f.Add([]byte("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"))
 	f.Add([]byte("GET / HTTP/1.1\r\nUser-Agent: fuzz\r\nhost:example.org:8080\r\n\r\n"))
 	f.Add([]byte("GET / HTTP/1.0\n\n"))
+	f.Add([]byte("GET /" + strings.Repeat("a", 4090) + " HTTP/1.1\r\nHost: example.org\r\n\r\n"))
+	f.Add([]byte("SSH-2.0-OpenSSH_9.6\r\nHost: example.org\r\n\r\n"))
 	f.Add([]byte("GET / HTTP/1.1\r\nX-Pad: " + strings.Repeat("a", 5000) + "\r\nHost: example.org\r\n\r\n"))
 	f.Add(fuzzClientHello)
 	f.Add([]byte{})
