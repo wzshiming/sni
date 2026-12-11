@@ -1,80 +1,153 @@
 package sni
 
 import (
-	"context"
+	"bytes"
+	"crypto/tls"
+	"io"
 	"net"
-	"net/http"
+	"strings"
 	"testing"
+	"time"
 )
 
-func BenchmarkHTTPHost(b *testing.B) {
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer listener.Close()
-	want := "example.org"
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			name, err := HTTPHost(conn)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if name != want {
-				b.Errorf("want %q, got %q", want, name)
-			}
-			conn.Close()
-		}
-	}()
-	cli := http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return net.Dial(network, listener.Addr().String())
-			},
-		},
-	}
-
-	for n := 0; n != b.N; n++ {
-		cli.Get("http://" + want)
-	}
-}
+// The benchmarks read from memory, so they measure the parsers and nothing
+// else. On a connection every call of Read is a system call on top of that,
+// which is why the number of calls is reported as reads/op.
 
 func BenchmarkTLSHost(b *testing.B) {
-	listener, err := net.Listen("tcp", ":0")
-	if err != nil {
+	hello := benchClientHello(b, "example.org")
+
+	// crypto/tls sends server_name as the first extension.
+	b.Run("server name first", func(b *testing.B) {
+		benchHost(b, TLSHost, hello, "example.org")
+	})
+	// Clients that shuffle their extensions, as Chrome does, may send it last.
+	b.Run("server name last", func(b *testing.B) {
+		benchHost(b, TLSHost, benchServerNameLast(b, hello), "example.org")
+	})
+}
+
+// BenchmarkTLSHostNotTLS is the case of a port shared with other protocols,
+// where TLSHost is asked about a connection that is not TLS.
+func BenchmarkTLSHostNotTLS(b *testing.B) {
+	benchHost(b, TLSHost, []byte(benchRequest("")), "")
+}
+
+func BenchmarkHTTPHost(b *testing.B) {
+	// Most clients send the Host header first.
+	b.Run("host first", func(b *testing.B) {
+		request := benchRequest("Host: example.org\r\n")
+		benchHost(b, HTTPHost, []byte(request), "example.org")
+	})
+	b.Run("host last", func(b *testing.B) {
+		request := benchRequest("")
+		request = strings.TrimSuffix(request, "\r\n") + "Host: example.org\r\n\r\n"
+		benchHost(b, HTTPHost, []byte(request), "example.org")
+	})
+}
+
+// benchHost benchmarks host on a stream that starts with data.
+// An empty want means that host is expected to fail.
+func benchHost(b *testing.B, host func(io.Reader) (string, error), data []byte, want string) {
+	reader := bytes.NewReader(data)
+	counter := &benchReader{r: reader}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		reader.Reset(data)
+		got, err := host(counter)
+		if got != want || (err == nil) != (want != "") {
+			b.Fatalf("want %q, got %q, %v", want, got, err)
+		}
+	}
+	b.ReportMetric(float64(counter.calls)/float64(b.N), "reads/op")
+}
+
+// benchReader counts the calls of Read.
+type benchReader struct {
+	r     io.Reader
+	calls int
+}
+
+func (r *benchReader) Read(p []byte) (int, error) {
+	r.calls++
+	return r.r.Read(p)
+}
+
+// benchRequest returns the request of a browser with the given lines
+// following the request line.
+func benchRequest(first string) string {
+	return "GET /index.html?id=123 HTTP/1.1\r\n" +
+		first +
+		"Connection: keep-alive\r\n" +
+		"Cache-Control: max-age=0\r\n" +
+		"Upgrade-Insecure-Requests: 1\r\n" +
+		"User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n" +
+		"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\n" +
+		"Referer: http://example.org/\r\n" +
+		"Accept-Encoding: gzip, deflate\r\n" +
+		"Accept-Language: en-US,en;q=0.9\r\n" +
+		"Cookie: session=0123456789abcdef0123456789abcdef; theme=dark\r\n" +
+		"\r\n"
+}
+
+// benchClientHello returns the record with the ClientHello that crypto/tls
+// sends for serverName.
+func benchClientHello(b *testing.B, serverName string) []byte {
+	client, server := net.Pipe()
+	defer server.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer client.Close()
+		config := &tls.Config{ServerName: serverName, NextProtos: []string{"h2", "http/1.1"}}
+		// The handshake fails once the server side is closed.
+		tls.Client(client, config).Handshake()
+	}()
+
+	server.SetReadDeadline(time.Now().Add(10 * time.Second))
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(server, header); err != nil {
 		b.Fatal(err)
 	}
-	defer listener.Close()
-	want := "example.org"
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			name, err := TLSHost(conn)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if name != want {
-				b.Errorf("want %q, got %q", want, name)
-			}
-			conn.Close()
-		}
-	}()
-	cli := http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return net.Dial(network, listener.Addr().String())
-			},
-		},
+	record := make([]byte, int(header[3])<<8|int(header[4]))
+	if _, err := io.ReadFull(server, record); err != nil {
+		b.Fatal(err)
+	}
+	server.Close()
+	<-done
+	return append(header, record...)
+}
+
+// benchServerNameLast returns a copy of the ClientHello with the server_name
+// extension moved behind all other extensions.
+func benchServerNameLast(b *testing.B, hello []byte) []byte {
+	uint16At := func(i int) int {
+		return int(hello[i])<<8 | int(hello[i+1])
 	}
 
-	for n := 0; n != b.N; n++ {
-		cli.Get("https://" + want)
+	// record header, handshake header, version, random
+	i := 5 + 4 + 2 + 32
+	i += 1 + int(hello[i]) // session id
+	i += 2 + uint16At(i)   // cipher suites
+	i += 1 + int(hello[i]) // compression methods
+	i += 2                 // length of the extensions
+
+	result := append([]byte{}, hello[:i]...)
+	var serverName []byte
+	for i < len(hello) {
+		end := i + 4 + uint16At(i+2)
+		if uint16At(i) == 0 {
+			serverName = hello[i:end]
+		} else {
+			result = append(result, hello[i:end]...)
+		}
+		i = end
 	}
+	if serverName == nil || i != len(hello) {
+		b.Fatal("unexpected layout of the client hello")
+	}
+	return append(result, serverName...)
 }
