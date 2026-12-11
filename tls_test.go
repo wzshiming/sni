@@ -3,6 +3,8 @@ package sni
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -103,6 +105,49 @@ func TestTLSHost(t *testing.T) {
 			checkResult(t, got, err, tt.want, tt.wantErr)
 		})
 	}
+}
+
+// TestTLSHostNotTLS checks that input that is not TLS is rejected as soon as
+// that can be told, without waiting for more data from the peer.
+func TestTLSHostNotTLS(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "short http request", input: "GET / HTTP/1.0\r\n\r\n"},
+		{name: "long http request", input: "GET / HTTP/1.1\r\nHost: example.org\r\nUser-Agent: test\r\n\r\n"},
+		{name: "socks5 greeting", input: "\x05\x01\x00"},
+		{name: "single byte", input: "\x00"},
+		{name: "tls alert record", input: "\x15\x03\x03\x00\x02\x02\x28"},
+		{name: "handshake record of ssl 2", input: "\x16\x02\x00\x00\x10"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &blockingReader{r: strings.NewReader(tt.input)}
+			got, err := TLSHost(r)
+			checkResult(t, got, err, "", errAny)
+			if r.blocked {
+				t.Errorf("waited for more data after %q", tt.input)
+			}
+		})
+	}
+}
+
+// blockingReader stands in for a connection whose peer has sent everything
+// it is going to send and now waits for an answer: reading past the end of r
+// would block forever. Read reports that case as an error and records it.
+type blockingReader struct {
+	r       io.Reader
+	blocked bool
+}
+
+func (b *blockingReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err == io.EOF {
+		b.blocked = true
+		return n, errors.New("read would block")
+	}
+	return n, err
 }
 
 // TestTLSHostTruncated checks that every incomplete ClientHello is an error.
