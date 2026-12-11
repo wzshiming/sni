@@ -103,16 +103,35 @@ func skipSN(r io.Reader, tmp []byte) error {
 // skipExtensionBlock skips the extension block
 func skipExtensionBlock(r io.Reader, tmp []byte) error {
 	const (
-		totalLengthOffset = 5
-		sessionIDOffset   = totalLengthOffset + 38
+		recordHeaderLength = 5
+		sessionIDOffset    = recordHeaderLength + 38
 	)
 
-	n, err := io.ReadFull(r, tmp[:sessionIDOffset+1])
+	// Check the record header before asking for the rest of the client hello:
+	// a peer that speaks another protocol may have sent fewer bytes than that
+	// and be waiting for an answer, so reading more would block.
+	n, err := io.ReadAtLeast(r, tmp[:recordHeaderLength], 1)
+	if err != nil {
+		return fmt.Errorf("record header: %w", err)
+	}
+	if tmp[0] != 0x16 {
+		return fmt.Errorf("not a TLS handshake: %q", tmp[:n])
+	}
+	if n < recordHeaderLength {
+		m, err := io.ReadFull(r, tmp[n:recordHeaderLength])
+		n += m
+		if err != nil {
+			return fmt.Errorf("record header: %q: %w", tmp[:n], err)
+		}
+	}
+	if tmp[1] != 0x03 {
+		return fmt.Errorf("not a TLS handshake: %q", tmp[:n])
+	}
+
+	m, err := io.ReadFull(r, tmp[recordHeaderLength:sessionIDOffset+1])
+	n += m
 	if err != nil {
 		return fmt.Errorf("client hello: %q: %w", tmp[:n], err)
-	}
-	if tmp[0] != 0x16 || tmp[1] != 0x03 {
-		return fmt.Errorf("not a TLS handshake: %q", tmp[:n])
 	}
 
 	sessionIDLength := int(tmp[sessionIDOffset])
