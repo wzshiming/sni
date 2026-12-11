@@ -17,87 +17,122 @@ func TLSHost(r io.Reader) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("extension block: %w", err)
 	}
-	err = skipSN(r, tmp)
+	extensionLength, err := findServerNameExtension(r, tmp)
 	if err != nil {
-		return "", fmt.Errorf("SN block: %w", err)
+		return "", fmt.Errorf("extensions: %w", err)
 	}
-	err = skipSNI(r, tmp)
+	name, err := readHostName(r, extensionLength, tmp)
 	if err != nil {
-		return "", fmt.Errorf("SNI block: %w", err)
+		return "", fmt.Errorf("server name: %w", err)
 	}
-	_, err = io.ReadFull(r, tmp[:2])
-	if err != nil {
-		return "", err
-	}
-	serverNameLen := number(tmp[:2])
-	if serverNameLen <= 0 {
-		return "", ErrNotFound
-	}
-	if serverNameLen > len(tmp) {
-		return "", fmt.Errorf("server name too long: %d", serverNameLen)
-	}
-	_, err = io.ReadFull(r, tmp[:serverNameLen])
-	if err != nil {
-		return "", err
-	}
-	return string(tmp[:serverNameLen]), nil
+	return name, nil
 }
 
-// skipSNI skips the SNI block
-func skipSNI(r io.Reader, tmp []byte) error {
+// findServerNameExtension skips the extensions in front of the server_name
+// extension and returns the length of its data.
+func findServerNameExtension(r io.Reader, tmp []byte) (int, error) {
+	const (
+		typeServerName = 0
+	)
+
 	_, err := io.ReadFull(r, tmp[:2])
 	if err != nil {
-		return fmt.Errorf("failed to read SNI block length: %w", err)
+		return 0, fmt.Errorf("failed to read length: %w", err)
 	}
 	blockLength := number(tmp[:2])
 	for length := 0; length < blockLength; {
-		_, err = io.ReadFull(r, tmp[:3])
+		// type and length of the extension
+		_, err = io.ReadFull(r, tmp[:4])
 		if err != nil {
-			return fmt.Errorf("failed to read SNI block item: %w", err)
+			return 0, fmt.Errorf("failed to read extension header: %w", err)
 		}
-		if tmp[2] == 0 {
-			return nil
+		extensionType := number(tmp[:2])
+		extensionLength := number(tmp[2:4])
+
+		length += extensionLength + 4
+		if length > blockLength {
+			return 0, fmt.Errorf("extension %d exceeds the extensions by %d bytes", extensionType, length-blockLength)
+		}
+		if extensionType == typeServerName {
+			return extensionLength, nil
 		}
 
-		itemLength := number(tmp[:2]) - 1
-		length += itemLength + 4
-		err = skip(r, itemLength, tmp)
+		err = skip(r, extensionLength, tmp)
 		if err != nil {
-			return fmt.Errorf("failed to skip SNI block item data: %w", err)
+			return 0, fmt.Errorf("failed to skip extension %d: %d: %w", extensionType, extensionLength, err)
 		}
 	}
-	return ErrNotFound
+	return 0, ErrNotFound
 }
 
-// skipSN skips the SN block
-func skipSN(r io.Reader, tmp []byte) error {
+// readHostName returns the first host name in a server_name extension
+// whose data has the given length:
+//
+//	uint16 length of the list
+//	list of
+//	    uint8  name type, 0 for a host name
+//	    uint16 length of the name
+//	    name
+func readHostName(r io.Reader, extensionLength int, tmp []byte) (string, error) {
+	const (
+		nameTypeHostName = 0
+		// a DNS name is at most 255 bytes long
+		maxHostNameLength = 255
+	)
+
+	if extensionLength == 0 {
+		return "", ErrNotFound
+	}
+	if extensionLength < 2 {
+		return "", fmt.Errorf("extension too short: %d", extensionLength)
+	}
 	_, err := io.ReadFull(r, tmp[:2])
 	if err != nil {
-		return fmt.Errorf("failed to read SN block: %w", err)
+		return "", fmt.Errorf("failed to read list length: %w", err)
 	}
-	blockLength := number(tmp[:2])
-	for length := 0; length+4 < blockLength; {
-		_, err = io.ReadFull(r, tmp[:2])
-		if err != nil {
-			return fmt.Errorf("failed to read SN block item: %w", err)
+	remaining := number(tmp[:2])
+	if remaining > extensionLength-2 {
+		return "", fmt.Errorf("list exceeds the extension by %d bytes", remaining-(extensionLength-2))
+	}
+
+	for remaining > 0 {
+		if remaining < 3 {
+			return "", fmt.Errorf("list entry too short: %d", remaining)
 		}
-		if tmp[0] == 0 && tmp[1] == 0 {
-			return nil
+		_, err = io.ReadFull(r, tmp[:3])
+		if err != nil {
+			return "", fmt.Errorf("failed to read list entry: %w", err)
+		}
+		nameType := tmp[0]
+		nameLength := number(tmp[1:3])
+
+		remaining -= 3
+		if nameLength > remaining {
+			return "", fmt.Errorf("name exceeds the list by %d bytes", nameLength-remaining)
+		}
+		remaining -= nameLength
+
+		if nameType != nameTypeHostName {
+			err = skip(r, nameLength, tmp)
+			if err != nil {
+				return "", fmt.Errorf("failed to skip name of type %d: %w", nameType, err)
+			}
+			continue
 		}
 
-		_, err = io.ReadFull(r, tmp[:2])
-		if err != nil {
-			return fmt.Errorf("failed to read SN block item length: %w", err)
+		if nameLength == 0 {
+			return "", ErrNotFound
 		}
-
-		itemLength := number(tmp[:2])
-		length += itemLength + 4
-		err = skip(r, itemLength, tmp)
-		if err != nil {
-			return fmt.Errorf("failed to skip SN block item data: %d %w", itemLength, err)
+		if nameLength > maxHostNameLength {
+			return "", fmt.Errorf("host name too long: %d", nameLength)
 		}
+		_, err = io.ReadFull(r, tmp[:nameLength])
+		if err != nil {
+			return "", fmt.Errorf("failed to read host name: %w", err)
+		}
+		return string(tmp[:nameLength]), nil
 	}
-	return ErrNotFound
+	return "", ErrNotFound
 }
 
 // skipExtensionBlock skips the extension block
