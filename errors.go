@@ -16,4 +16,9 @@ var (
 	// does not start with an HTTP/1.x request line. Test for it with
 	// errors.Is.
 	ErrNotHTTP = errors.New("not an HTTP request")
+
+	// ErrNotQUIC is returned by QUICHost, possibly wrapped, when the first
+	// datagram does not hold an Initial packet of a QUIC client. Test for
+	// it with errors.Is.
+	ErrNotQUIC = errors.New("not a QUIC initial packet")
 )
