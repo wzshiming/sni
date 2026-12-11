@@ -180,6 +180,71 @@ func TestHTTPHost(t *testing.T) {
 			wantErr: errAny,
 		},
 		{
+			name:    "slash in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org/example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "question mark in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org?example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "hash in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org#example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "at sign in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org@example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "backslash in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org\\example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "double quote in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org\"example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "angle bracket in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org<example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "curly brace in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org{example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "pipe in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org|example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "caret in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org^example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "backtick in host",
+			request: "GET / HTTP/1.1\r\nHost: example.org`example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "characters of a URI host",
+			request: "GET / HTTP/1.1\r\nHost: xn--bcher-kva.ex_ample~1!$&'()*+,;=%41\r\n\r\n",
+			want:    "xn--bcher-kva.ex_ample~1!$&'()*+,;=%41",
+		},
+		{
+			name:    "ipv6 host with a zone",
+			request: "GET / HTTP/1.1\r\nHost: [fe80::1%25eth0]:8080\r\n\r\n",
+			want:    "[fe80::1%25eth0]:8080",
+		},
+		{
 			name:    "invalid host is not skipped",
 			request: "GET / HTTP/1.1\r\nHost: example.org example.com\r\nHost: example.net\r\n\r\n",
 			wantErr: errAny,
@@ -298,6 +363,26 @@ func TestHTTPHost(t *testing.T) {
 			name:    "absolute form with a control character",
 			request: "GET http://example.org\x00.example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
 			wantErr: errAny,
+		},
+		{
+			name:    "absolute form with a backslash",
+			request: "GET http://example.com\\@example.org/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "absolute form with a space in the user information",
+			request: "GET http://a\tb@example.org/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "absolute form with two at signs",
+			request: "GET http://example.com@user@example.org/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "absolute form with user information of URI characters",
+			request: "GET http://us%41er:p;a=s,s!@example.org/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			want:    "example.org",
 		},
 		{
 			name:    "absolute form without a version",

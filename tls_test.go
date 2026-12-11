@@ -181,6 +181,26 @@ func TestTLSHost(t *testing.T) {
 			wantErr: errAny,
 		},
 		{
+			name:    "slash in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org/.example.com")}}),
+			wantErr: errAny,
+		},
+		{
+			name:    "at sign in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.com@example.org")}}),
+			wantErr: errAny,
+		},
+		{
+			name:    "backslash in host name",
+			hello:   clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org\\.example.com")}}),
+			wantErr: errAny,
+		},
+		{
+			name:  "host name with characters of a URI host",
+			hello: clientHello(helloSpec{extensions: [][]byte{serverNameExtension("xn--bcher-kva.example_1-a~")}}),
+			want:  "xn--bcher-kva.example_1-a~",
+		},
+		{
 			name: "invalid host name is not skipped",
 			hello: clientHello(helloSpec{extensions: [][]byte{
 				serverNameListExtension(serverName(0, "bad name"), serverName(0, "example.org")),

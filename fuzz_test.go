@@ -113,11 +113,12 @@ func fuzzQUICHost(t *testing.T, datagram []byte) (string, error) {
 	return host, err
 }
 
-// checkFuzzHostChars checks that a host holds no white space or control
-// characters, which no parser may report.
+// checkFuzzHostChars checks that a host holds no white space, control
+// characters or other characters that may not appear in a host, which no
+// parser may report.
 func checkFuzzHostChars(t *testing.T, host string) {
 	for i := 0; i < len(host); i++ {
-		if c := host[i]; c <= ' ' || c == 0x7f {
+		if c := host[i]; c <= ' ' || c == 0x7f || strings.IndexByte("\"#/<>?@\\^`{|}", c) >= 0 {
 			t.Errorf("host %q contains the character %q", host, c)
 			return
 		}
