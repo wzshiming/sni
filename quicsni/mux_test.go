@@ -324,3 +324,154 @@ func TestMuxIncomplete(t *testing.T) {
 		t.Fatal("want the pending session forgotten")
 	}
 }
+
+// TestMuxSessionLimits checks that a Mux makes room for new connections
+// by giving up on those that waited the longest, rather than dropping the
+// new ones.
+func TestMuxSessionLimits(t *testing.T) {
+	hello := quicClientHello("example.org")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+	dcid := func(i int) []byte {
+		return []byte{0xd0, 0, 0, 0, 0, 0, byte(i >> 8), byte(i)}
+	}
+	// the first part of a ClientHello, and the rest of it
+	first := func(i int) []byte {
+		return quicInitial(quicSpec{dcid: dcid(i), payload: quicCrypto(0, hello[:20])})
+	}
+	rest := func(i int) []byte {
+		return quicInitial(quicSpec{dcid: dcid(i), packetNumber: 1, payload: quicCrypto(20, hello[20:])})
+	}
+	whole := func(i int) []byte {
+		return quicInitial(quicSpec{dcid: dcid(i), payload: quicCrypto(0, hello)})
+	}
+
+	mux := NewMux(nil)
+	mux.maxPending, mux.maxRouted = 4, 4
+	route := mux.NewRoute()
+	pick := func(string) *Route { return route }
+	send := func(b []byte) {
+		mux.datagram(quicPacket{data: b, addr: addr}, pick)
+	}
+	state := func(i int) string {
+		switch s := mux.sessions[string(dcid(i))]; {
+		case s == nil:
+			return "forgotten"
+		case s.sniffer != nil:
+			return "pending"
+		case s.route == route:
+			return "routed"
+		}
+		return "dropped"
+	}
+
+	// More connections wait for their ClientHello than a Mux keeps.
+	for i := 0; i < 5; i++ {
+		send(first(i))
+	}
+	if got := state(0); got != "forgotten" {
+		t.Fatalf("want the oldest pending session forgotten, it is %s", got)
+	}
+	for i := 1; i < 5; i++ {
+		if got := state(i); got != "pending" {
+			t.Fatalf("want session %d pending, it is %s", i, got)
+		}
+	}
+
+	// A pending session that completes is routed and makes room.
+	send(rest(1))
+	if got := state(1); got != "routed" {
+		t.Fatalf("want session 1 routed, it is %s", got)
+	}
+	send(first(5))
+	for i := 2; i < 6; i++ {
+		if got := state(i); got != "pending" {
+			t.Fatalf("want session %d pending, it is %s", i, got)
+		}
+	}
+
+	// More connections are routed than a Mux keeps.
+	for i := 10; i < 14; i++ {
+		send(whole(i))
+	}
+	if got := state(1); got != "forgotten" {
+		t.Fatalf("want the oldest routed session forgotten, it is %s", got)
+	}
+	for i := 10; i < 14; i++ {
+		if got := state(i); got != "routed" {
+			t.Fatalf("want session %d routed, it is %s", i, got)
+		}
+	}
+	// A client of a forgotten session that sends its ClientHello again
+	// is routed again.
+	send(whole(1))
+	if got := state(1); got != "routed" {
+		t.Fatalf("want session 1 routed again, it is %s", got)
+	}
+
+	// Pending sessions time out before routed ones.
+	mux.sweep(time.Now().Add(quicPendingTimeout + time.Second))
+	for i := 2; i < 6; i++ {
+		if got := state(i); got != "forgotten" {
+			t.Fatalf("want pending session %d forgotten, it is %s", i, got)
+		}
+	}
+	if got := state(13); got != "routed" {
+		t.Fatalf("want session 13 still routed, it is %s", got)
+	}
+	mux.sweep(time.Now().Add(quicSessionTimeout + 2*time.Second))
+	if len(mux.sessions) != 0 || mux.pending.len() != 0 || mux.routed.len() != 0 {
+		t.Fatalf("want all sessions forgotten, %d are left", len(mux.sessions))
+	}
+}
+
+// TestSessionQueue checks that a queue keeps its order as it is
+// compacted.
+func TestSessionQueue(t *testing.T) {
+	var q sessionQueue
+	next, want := 0, 0
+	for round := 0; round < 10; round++ {
+		for i := 0; i < 1500; i++ {
+			q.push(&quicSession{id: string(rune(next))})
+			next++
+		}
+		for i := 0; i < 1000; i++ {
+			if s := q.pop(); s.id != string(rune(want)) {
+				t.Fatalf("want session %d, got %q", want, s.id)
+			}
+			want++
+		}
+	}
+	if q.len() != next-want || q.front().id != string(rune(want)) {
+		t.Fatal("want the rest of the sessions in order")
+	}
+	if cap(q.items) > 4*q.len() {
+		t.Fatalf("want the queue compacted, it holds %d in %d", q.len(), cap(q.items))
+	}
+}
+
+// TestMuxCloseWithoutServe checks that the routes stop reading once the
+// Mux is closed, also if Serve never ran.
+func TestMuxCloseWithoutServe(t *testing.T) {
+	mux := NewMux(listenUDP(t))
+	route := mux.NewRoute()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := route.ReadFrom(make([]byte, 1500))
+		result <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	mux.Close()
+	select {
+	case err := <-result:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("want net.ErrClosed, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadFrom still blocks after Close")
+	}
+	// Closing again, and serving the closed socket, are fine.
+	mux.Close()
+	if err := mux.Serve(func(string) *Route { return route }); err == nil {
+		t.Fatal("want Serve to fail on a closed socket")
+	}
+}

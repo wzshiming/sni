@@ -26,9 +26,19 @@ const (
 	// to read them. More are dropped, as a socket drops them.
 	quicRouteQueueLength = 1024
 
-	// maxQUICMuxSessions is the number of new connections that a Mux
-	// keeps track of before it drops the datagrams of more.
-	maxQUICMuxSessions = 4096
+	// maxQUICMuxPending is the number of connections whose ClientHello
+	// a Mux waits for at once. The connection that waited the longest is
+	// given up on to make room for another. A client sends its whole
+	// ClientHello within a round trip, so a flood of datagrams that start
+	// connections that are never completed only pushes out a client if
+	// it brings this many in less time.
+	maxQUICMuxPending = 4096
+
+	// maxQUICMuxRouted is the number of connections whose route a Mux
+	// keeps by the connection ID that the client chose. The oldest is
+	// forgotten to make room for another: the client uses the connection
+	// ID of the server by then, or sends its ClientHello again.
+	maxQUICMuxRouted = 1 << 16
 
 	// quicPendingTimeout is how long a Mux waits for the rest of
 	// a ClientHello, and quicSessionTimeout how long it routes the
@@ -94,7 +104,10 @@ type Mux struct {
 	conn    net.PacketConn
 	msgConn udpMsgConn
 	block   cipher.Block
-	done    chan struct{}
+
+	// done is closed once Serve returns or the Mux is closed.
+	done     chan struct{}
+	doneOnce sync.Once
 
 	mu      sync.RWMutex
 	routes  []*Route
@@ -102,8 +115,15 @@ type Mux struct {
 
 	// sessions are the connections whose ClientHello was or is being read,
 	// by the connection ID that the client chose. Only Serve uses them.
-	sessions  map[string]*quicSession
-	lastSweep time.Time
+	// pending holds those whose ClientHello is being read and routed
+	// those that have their route, each oldest first. A queue may also
+	// hold sessions that left it, which are skipped.
+	sessions   map[string]*quicSession
+	pending    sessionQueue
+	routed     sessionQueue
+	maxPending int
+	maxRouted  int
+	lastSweep  time.Time
 
 	// learnMu guards the connection IDs that routes made themselves, and
 	// the addresses of the clients that those routes talk to.
@@ -130,7 +150,9 @@ type udpMsgConn interface {
 
 // quicSession is a connection by the connection ID that the client chose.
 type quicSession struct {
-	created time.Time
+	id string
+	// since is when the session entered its queue.
+	since time.Time
 	// sniffer is set while the ClientHello is incomplete. It has read the
 	// datagrams that came of it so far, which are held in datagrams.
 	sniffer   *quicSniffer
@@ -158,10 +180,12 @@ func NewMux(conn net.PacketConn) *Mux {
 		panic(err)
 	}
 	m := &Mux{
-		conn:     conn,
-		block:    block,
-		done:     make(chan struct{}),
-		sessions: map[string]*quicSession{},
+		conn:       conn,
+		block:      block,
+		done:       make(chan struct{}),
+		sessions:   map[string]*quicSession{},
+		maxPending: maxQUICMuxPending,
+		maxRouted:  maxQUICMuxRouted,
 
 		learned:        map[string]*quicLearned{},
 		learnedLengths: map[int]int{},
@@ -201,7 +225,7 @@ func (m *Mux) SetNonQUICRoute(r *Route) {
 
 // Serve reads datagrams from the socket and hands them to the routes,
 // until reading fails, and returns that error. The routes cannot read
-// after that.
+// after that, nor after the Mux is closed.
 //
 // The route of a new connection is the one that route returns for the
 // host name in the ClientHello, which is empty if it names none. If route
@@ -209,7 +233,7 @@ func (m *Mux) SetNonQUICRoute(r *Route) {
 // of the connection are dropped. Serve waits for route, so it should not
 // take long.
 func (m *Mux) Serve(route func(host string) *Route) error {
-	defer close(m.done)
+	defer m.finish()
 	buf := make([]byte, maxDatagramLength)
 	var oob []byte
 	if m.msgConn != nil {
@@ -239,9 +263,17 @@ func (m *Mux) LocalAddr() net.Addr {
 	return m.conn.LocalAddr()
 }
 
-// Close closes the socket, which ends Serve.
+// Close closes the socket, which ends Serve, and ends the reads of the
+// routes, also if Serve was never called.
 func (m *Mux) Close() error {
-	return m.conn.Close()
+	err := m.conn.Close()
+	m.finish()
+	return err
+}
+
+// finish ends the reads of the routes.
+func (m *Mux) finish() {
+	m.doneOnce.Do(func() { close(m.done) })
 }
 
 // datagram routes p, whose buffers it does not keep.
@@ -307,12 +339,17 @@ func (m *Mux) datagram(p quicPacket, pick func(string) *Route) {
 
 	now := time.Now()
 	m.sweep(now)
-	if len(m.sessions) >= maxQUICMuxSessions {
-		return
-	}
-	s := &quicSession{created: now, sniffer: newSniffer()}
-	m.sessions[string(dst)] = s
+	s := &quicSession{id: string(dst), since: now, sniffer: newSniffer()}
+	m.sessions[s.id] = s
 	m.sniff(s, p, pick)
+	if s.sniffer != nil {
+		for m.pending.len() >= m.maxPending {
+			if old := m.pending.pop(); m.isPending(old) {
+				m.forget(old)
+			}
+		}
+		m.pending.push(s)
+	}
 }
 
 // parseLongHeader returns the version and the connection IDs of a long
@@ -389,6 +426,34 @@ func (m *Mux) sniff(s *quicSession, p quicPacket, pick func(string) *Route) {
 		}
 	}
 	s.datagrams = nil
+
+	// The session is kept, without its route if it has none, so that
+	// the datagrams that follow go the same way.
+	for m.routed.len() >= m.maxRouted {
+		if old := m.routed.pop(); m.sessions[old.id] == old {
+			m.forget(old)
+		}
+	}
+	s.since = time.Now()
+	m.routed.push(s)
+}
+
+// isPending reports whether s waits for its ClientHello and is not
+// forgotten.
+func (m *Mux) isPending(s *quicSession) bool {
+	return s.sniffer != nil && m.sessions[s.id] == s
+}
+
+// forget drops the session s.
+func (m *Mux) forget(s *quicSession) {
+	if m.sessions[s.id] == s {
+		delete(m.sessions, s.id)
+	}
+	if s.sniffer != nil {
+		s.sniffer.release()
+		s.sniffer = nil
+	}
+	s.datagrams = nil
 }
 
 // sweep forgets the sessions that are done, once a second.
@@ -397,15 +462,68 @@ func (m *Mux) sweep(now time.Time) {
 		return
 	}
 	m.lastSweep = now
-	for id, s := range m.sessions {
-		age := now.Sub(s.created)
-		if age > quicSessionTimeout || (s.sniffer != nil && age > quicPendingTimeout) {
-			if s.sniffer != nil {
-				s.sniffer.release()
-			}
-			delete(m.sessions, id)
+	for s := m.pending.front(); s != nil; s = m.pending.front() {
+		pending := m.isPending(s)
+		if pending && now.Sub(s.since) <= quicPendingTimeout {
+			break
+		}
+		m.pending.pop()
+		if pending {
+			m.forget(s)
 		}
 	}
+	for s := m.routed.front(); s != nil; s = m.routed.front() {
+		live := m.sessions[s.id] == s
+		if live && now.Sub(s.since) <= quicSessionTimeout {
+			break
+		}
+		m.routed.pop()
+		if live {
+			m.forget(s)
+		}
+	}
+}
+
+// sessionQueue is a queue of sessions, oldest first.
+type sessionQueue struct {
+	items []*quicSession
+	head  int
+}
+
+func (q *sessionQueue) len() int {
+	return len(q.items) - q.head
+}
+
+func (q *sessionQueue) push(s *quicSession) {
+	q.items = append(q.items, s)
+}
+
+// front returns the oldest session, or nil if q is empty.
+func (q *sessionQueue) front() *quicSession {
+	if q.len() == 0 {
+		return nil
+	}
+	return q.items[q.head]
+}
+
+// pop removes the oldest session and returns it. q must not be empty.
+func (q *sessionQueue) pop() *quicSession {
+	s := q.items[q.head]
+	q.items[q.head] = nil
+	q.head++
+	switch {
+	case q.head == len(q.items):
+		q.items, q.head = q.items[:0], 0
+	case q.head >= 1024 && q.head*2 >= len(q.items):
+		// Move what is left to the front, so that the slice does not
+		// grow for good.
+		n := copy(q.items, q.items[q.head:])
+		for i := n; i < len(q.items); i++ {
+			q.items[i] = nil
+		}
+		q.items, q.head = q.items[:n], 0
+	}
+	return s
 }
 
 // deliver hands a copy of p to r, if r is not nil.

@@ -91,6 +91,7 @@ func benchMux(b *testing.B, datagrams [][]byte) {
 			}
 			delete(mux.sessions, id)
 		}
+		mux.pending, mux.routed = sessionQueue{}, sessionQueue{}
 		for len(route.queue) > 0 {
 			<-route.queue
 		}
