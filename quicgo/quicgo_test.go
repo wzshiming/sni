@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,101 +63,164 @@ func listenUDP(t *testing.T) *net.UDPConn {
 	return conn
 }
 
+type listener interface {
+	Accept(context.Context) (*quic.Conn, error)
+}
+
 // serve answers every line on the streams of ln with name, the line and
-// the address of the client.
-func serve(t *testing.T, ln *quic.Listener, name string) {
+// what the server knows of the connection.
+func serve(ln listener, name string) {
 	for {
 		conn, err := ln.Accept(context.Background())
 		if err != nil {
 			return
 		}
 		go func() {
-			stream, err := conn.AcceptStream(context.Background())
-			if err != nil {
-				return
-			}
-			r := bufio.NewReader(stream)
 			for {
-				line, err := r.ReadString('\n')
+				stream, err := conn.AcceptStream(context.Background())
 				if err != nil {
 					return
 				}
-				fmt.Fprintf(stream, "%s %s %s\n", name, line[:len(line)-1], conn.RemoteAddr())
+				go func() {
+					r := bufio.NewReader(stream)
+					for {
+						line, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						state := conn.ConnectionState()
+						fmt.Fprintf(stream, "%s %s %s gso=%t\n", name, line[:len(line)-1], conn.RemoteAddr(), state.GSO)
+					}
+				}()
 			}
 		}()
 	}
 }
 
-func TestQUICMux(t *testing.T) {
-	cert, pool := certificate(t, "a.test", "b.test", "c.test")
-	serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{alpn}}
+// answer is what serve answers.
+type answer struct {
+	name, line, addr, gso string
+}
 
-	mux := sni.NewQUICMux(listenUDP(t))
-	routes := map[string]*sni.QUICRoute{}
-	for _, name := range []string{"a.test", "b.test"} {
-		route := mux.NewRoute()
-		routes[name] = route
-		tr := NewTransport(route)
-		t.Cleanup(func() { tr.Close() })
-		ln, err := tr.Listen(serverTLS, nil)
+// ask sends line on a new stream of conn until test is true of the
+// answer, which serve gives.
+func ask(t *testing.T, conn *quic.Conn, line string, test func(answer) bool) answer {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	stream.SetDeadline(time.Now().Add(5 * time.Second))
+	r := bufio.NewReader(stream)
+	var a answer
+	for i := 0; i < 20; i++ {
+		if i > 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		fmt.Fprintf(stream, "%s\n", line)
+		got, err := r.ReadString('\n')
 		if err != nil {
 			t.Fatal(err)
 		}
-		go serve(t, ln, name)
+		f := strings.Fields(got)
+		if len(f) != 4 {
+			t.Fatalf("answer %q", got)
+		}
+		a = answer{f[0], f[1], f[2], f[3]}
+		if test == nil || test(a) {
+			return a
+		}
 	}
-	go mux.Serve(func(host string) *sni.QUICRoute { return routes[host] })
-	t.Cleanup(func() { mux.Close() })
+	t.Fatalf("answer %+v", a)
+	return a
+}
 
-	clientUDP := listenUDP(t)
-	client := &quic.Transport{Conn: clientUDP}
-	t.Cleanup(func() { client.Close() })
+type setup struct {
+	mux     *sni.QUICMux
+	pool    *x509.CertPool
+	retries atomic.Int32
+	nonQUIC *quic.Transport
+	routes  map[string]*quic.Transport
+}
 
-	dial := func(host string, timeout time.Duration) (*quic.Conn, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		return client.Dial(ctx, mux.LocalAddr(), &tls.Config{ServerName: host, RootCAs: pool, NextProtos: []string{alpn}}, nil)
+// newSetup serves a.test and b.test, and r.test with Retry, behind
+// a QUICMux.
+func newSetup(t *testing.T) *setup {
+	cert, pool := certificate(t, "a.test", "b.test", "r.test", "direct.test")
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{alpn}}
+	s := &setup{mux: sni.NewQUICMux(listenUDP(t)), pool: pool, routes: map[string]*quic.Transport{}}
+
+	byHost := map[string]*sni.QUICRoute{}
+	for _, name := range []string{"a.test", "b.test", "r.test"} {
+		route := s.mux.NewRoute()
+		byHost[name] = route
+		tr := NewTransport(route)
+		if name == "r.test" {
+			tr.VerifySourceAddress = func(net.Addr) bool {
+				s.retries.Add(1)
+				return true
+			}
+		}
+		s.routes[name] = tr
+		t.Cleanup(func() { tr.Close() })
+		ln, err := tr.ListenEarly(serverTLS, &quic.Config{Allow0RTT: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go serve(ln, name)
 	}
+
+	route := s.mux.NewRoute()
+	s.mux.SetNonQUICRoute(route)
+	s.nonQUIC = NewTransport(route)
+	t.Cleanup(func() { s.nonQUIC.Close() })
+
+	go s.mux.Serve(func(host string) *sni.QUICRoute { return byHost[host] })
+	t.Cleanup(func() { s.mux.Close() })
+	return s
+}
+
+func (s *setup) tlsConfig(host string) *tls.Config {
+	return &tls.Config{ServerName: host, RootCAs: s.pool, NextProtos: []string{alpn}}
+}
+
+func dial(t *testing.T, tr *quic.Transport, addr net.Addr, tlsConf *tls.Config, conf *quic.Config) *quic.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := tr.Dial(ctx, addr, tlsConf, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseWithError(0, "") })
+	return conn
+}
+
+func clientTransport(t *testing.T) (*quic.Transport, *net.UDPConn) {
+	udp := listenUDP(t)
+	tr := &quic.Transport{Conn: udp}
+	t.Cleanup(func() { tr.Close() })
+	return tr, udp
+}
+
+func TestQUICMux(t *testing.T) {
+	s := newSetup(t)
+	client, clientUDP := clientTransport(t)
 
 	for _, host := range []string{"a.test", "b.test"} {
 		t.Run(host, func(t *testing.T) {
-			conn, err := dial(host, 5*time.Second)
-			if err != nil {
-				t.Fatal(err)
+			conn := dial(t, client, s.mux.LocalAddr(), s.tlsConfig(host), nil)
+			a := ask(t, conn, "hello", nil)
+			if a.name != host || a.addr != clientUDP.LocalAddr().String() {
+				t.Fatalf("answer %+v", a)
 			}
-			defer conn.CloseWithError(0, "")
-			stream, err := conn.OpenStreamSync(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			stream.SetDeadline(time.Now().Add(5 * time.Second))
-			r := bufio.NewReader(stream)
-			// ask asks until the server sees the client at from, as it
-			// does once it has checked a new address.
-			ask := func(line string, from net.Addr) {
-				t.Helper()
-				want := fmt.Sprintf("%s %s %s\n", host, line, from)
-				var got string
-				for i := 0; i < 20 && got != want; i++ {
-					if i > 0 {
-						time.Sleep(50 * time.Millisecond)
-					}
-					fmt.Fprintf(stream, "%s\n", line)
-					var err error
-					if got, err = r.ReadString('\n'); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if got != want {
-					t.Fatalf("want %q, got %q", want, got)
-				}
-			}
-			ask("hello", clientUDP.LocalAddr())
 
 			// The client moves to another address and stays with its
-			// server.
-			movedUDP := listenUDP(t)
-			moved := &quic.Transport{Conn: movedUDP}
-			defer moved.Close()
+			// server, which sees it there once it has checked it.
+			moved, movedUDP := clientTransport(t)
 			path, err := conn.AddPath(moved)
 			if err != nil {
 				t.Fatal(err)
@@ -168,14 +233,132 @@ func TestQUICMux(t *testing.T) {
 			if err := path.Switch(); err != nil {
 				t.Fatal(err)
 			}
-			ask("moved", movedUDP.LocalAddr())
+			ask(t, conn, "moved", func(a answer) bool {
+				return a.name == host && a.addr == movedUDP.LocalAddr().String()
+			})
 		})
 	}
 
 	t.Run("unknown host", func(t *testing.T) {
-		if conn, err := dial("c.test", 500*time.Millisecond); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if conn, err := client.Dial(ctx, s.mux.LocalAddr(), s.tlsConfig("c.test"), nil); err == nil {
 			conn.CloseWithError(0, "")
 			t.Fatal("want no server for c.test")
 		}
 	})
 }
+
+func TestQUICMuxVersion2(t *testing.T) {
+	s := newSetup(t)
+	client, _ := clientTransport(t)
+	conn := dial(t, client, s.mux.LocalAddr(), s.tlsConfig("b.test"), &quic.Config{Versions: []quic.Version{quic.Version2}})
+	if v := conn.ConnectionState().Version; v != quic.Version2 {
+		t.Errorf("want version 2, got %v", v)
+	}
+	if a := ask(t, conn, "v2", nil); a.name != "b.test" {
+		t.Errorf("answer %+v", a)
+	}
+}
+
+func TestQUICMuxRetry(t *testing.T) {
+	s := newSetup(t)
+	client, _ := clientTransport(t)
+	conn := dial(t, client, s.mux.LocalAddr(), s.tlsConfig("r.test"), nil)
+	if a := ask(t, conn, "retry", nil); a.name != "r.test" {
+		t.Errorf("answer %+v", a)
+	}
+	if s.retries.Load() == 0 {
+		t.Error("want a Retry")
+	}
+}
+
+func TestQUICMux0RTT(t *testing.T) {
+	s := newSetup(t)
+	client, _ := clientTransport(t)
+	tlsConf := s.tlsConfig("a.test")
+	tlsConf.ClientSessionCache = tls.NewLRUClientSessionCache(10)
+
+	// The first connection brings a session ticket.
+	conn := dial(t, client, s.mux.LocalAddr(), tlsConf, nil)
+	ask(t, conn, "ticket", nil)
+	conn.CloseWithError(0, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	early, err := client.DialEarly(ctx, s.mux.LocalAddr(), tlsConf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer early.CloseWithError(0, "")
+	if a := ask(t, early, "early", nil); a.name != "a.test" {
+		t.Errorf("answer %+v", a)
+	}
+	if !early.ConnectionState().Used0RTT {
+		t.Error("want 0-RTT")
+	}
+}
+
+// TestQUICMuxDial checks that a server behind the QUICMux dials from its
+// route, and that it uses GSO there when it does on its own socket.
+func TestQUICMuxDial(t *testing.T) {
+	s := newSetup(t)
+	cert, pool := certificate(t, "direct.test")
+	direct := &quic.Transport{Conn: listenUDP(t)}
+	t.Cleanup(func() { direct.Close() })
+	ln, err := direct.Listen(&tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{alpn}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go serve(ln, "direct.test")
+
+	tlsConf := &tls.Config{ServerName: "direct.test", RootCAs: pool, NextProtos: []string{alpn}}
+	conn := dial(t, s.routes["a.test"], ln.Addr(), tlsConf, nil)
+	a := ask(t, conn, "dialed", nil)
+	if a.name != "direct.test" || a.addr != s.mux.LocalAddr().String() {
+		t.Errorf("answer %+v", a)
+	}
+	t.Logf("GSO: route %t, socket %s", conn.ConnectionState().GSO, a.gso)
+	if got, want := conn.ConnectionState().GSO, a.gso == "gso=true"; got != want {
+		t.Errorf("GSO is %t on the route and %t on a socket", got, want)
+	}
+}
+
+func TestQUICMuxNonQUIC(t *testing.T) {
+	s := newSetup(t)
+	peer := listenUDP(t)
+	stun := []byte{0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4}
+	if _, err := peer.WriteTo(stun, s.mux.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b := make([]byte, 100)
+	n, addr, err := s.nonQUIC.ReadNonQUICPacket(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b[:n]) != string(stun) || addr.String() != peer.LocalAddr().String() {
+		t.Errorf("want %x from %v, got %x from %v", stun, peer.LocalAddr(), b[:n], addr)
+	}
+	if _, err := s.nonQUIC.WriteTo([]byte("answer"), addr); err != nil {
+		t.Fatal(err)
+	}
+	peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, _, err := peer.ReadFrom(b); err != nil || string(b[:n]) != "answer" {
+		t.Errorf("want the answer, got %q, %v", b[:n], err)
+	}
+}
+
+// TestPacketConn checks that a route is taken for a UDP socket by quic-go
+// only if the socket of the QUICMux is one.
+func TestPacketConn(t *testing.T) {
+	if _, ok := PacketConn(sni.NewQUICMux(listenUDP(t)).NewRoute()).(quic.OOBCapablePacketConn); !ok {
+		t.Error("want an OOBCapablePacketConn on a UDP socket")
+	}
+	if _, ok := PacketConn(sni.NewQUICMux(packetConn{}).NewRoute()).(quic.OOBCapablePacketConn); ok {
+		t.Error("want no OOBCapablePacketConn on another")
+	}
+}
+
+type packetConn struct{ net.PacketConn }
