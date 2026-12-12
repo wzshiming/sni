@@ -16,6 +16,10 @@
 //
 // Batches of datagrams are not read: the Mux reads one datagram at
 // a time.
+//
+// The package takes a route as the Route interface, which *quicsni.Route
+// satisfies, and does not import quicsni: it works with any version of
+// github.com/wzshiming/sni that has the methods.
 package quicgo
 
 import (
@@ -23,14 +27,38 @@ import (
 	"syscall"
 
 	"github.com/quic-go/quic-go"
-	"github.com/wzshiming/sni/quicsni"
 	"golang.org/x/net/ipv4"
 )
+
+// Route is what this package needs of a route of a quicsni.Mux, which
+// *quicsni.Route has.
+type Route interface {
+	net.PacketConn
+
+	// NewConnectionID returns a new connection ID that routes to the
+	// route, of ConnectionIDLen bytes.
+	NewConnectionID() ([]byte, error)
+	ConnectionIDLen() int
+
+	// ReadMsg and WriteMsg read and write a datagram with its control
+	// messages, as ReadMsgUDP and WriteMsgUDP of a *net.UDPConn do.
+	ReadMsg(b, oob []byte) (n, oobn, flags int, addr net.Addr, err error)
+	WriteMsg(b, oob []byte, addr net.Addr) (n, oobn int, err error)
+
+	// RawConn returns the raw connection of the socket, or an error if
+	// the socket is not a *net.UDPConn.
+	RawConn() (syscall.RawConn, error)
+
+	// SetReadBuffer and SetWriteBuffer set the sizes of the buffers of
+	// the socket.
+	SetReadBuffer(bytes int) error
+	SetWriteBuffer(bytes int) error
+}
 
 // NewTransport returns a transport that reads and writes through route
 // and takes its connection IDs from it. Its other fields, such as
 // StatelessResetKey or VerifySourceAddress, may be set before it is used.
-func NewTransport(route *quicsni.Route) *quic.Transport {
+func NewTransport(route Route) *quic.Transport {
 	return &quic.Transport{
 		Conn:                  PacketConn(route),
 		ConnectionIDGenerator: ConnectionIDGenerator(route),
@@ -41,7 +69,7 @@ func NewTransport(route *quicsni.Route) *quic.Transport {
 // of the Mux is a *net.UDPConn, it is a quic.OOBCapablePacketConn that
 // reads and writes the control messages of the datagrams, so that quic-go
 // uses them as it does on the socket.
-func PacketConn(route *quicsni.Route) net.PacketConn {
+func PacketConn(route Route) net.PacketConn {
 	if _, err := route.RawConn(); err != nil {
 		return route
 	}
@@ -50,7 +78,7 @@ func PacketConn(route *quicsni.Route) net.PacketConn {
 
 // oobConn is a route that quic-go takes for a *net.UDPConn.
 type oobConn struct {
-	*quicsni.Route
+	Route
 }
 
 var _ quic.OOBCapablePacketConn = oobConn{}
@@ -86,12 +114,12 @@ func (c oobConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 
 // ConnectionIDGenerator returns a generator of the connection IDs of
 // route, for a quic.Transport that reads from route.
-func ConnectionIDGenerator(route *quicsni.Route) quic.ConnectionIDGenerator {
+func ConnectionIDGenerator(route Route) quic.ConnectionIDGenerator {
 	return generator{route}
 }
 
 type generator struct {
-	route *quicsni.Route
+	route Route
 }
 
 func (g generator) GenerateConnectionID() (quic.ConnectionID, error) {

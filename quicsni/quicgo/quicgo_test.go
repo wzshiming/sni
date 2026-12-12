@@ -382,3 +382,5 @@ func TestPacketConn(t *testing.T) {
 }
 
 type packetConn struct{ net.PacketConn }
+
+var _ Route = (*quicsni.Route)(nil)
