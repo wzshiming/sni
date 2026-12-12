@@ -35,18 +35,22 @@ jobs:
       - name: Test
         run: go test -race ./...
 
-  quicgo:
+  modules:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [quicgo, xnetquic]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: quicgo/go.mod
+          go-version-file: ${{ matrix.module }}/go.mod
       - name: Vet
-        working-directory: quicgo
+        working-directory: ${{ matrix.module }}
         run: go vet ./...
       - name: Test
-        working-directory: quicgo
+        working-directory: ${{ matrix.module }}
         run: go test -race ./...
 
   fuzz:
