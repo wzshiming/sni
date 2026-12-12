@@ -31,6 +31,10 @@ const (
 // A ClientHello is usually sent in one record, but a client may spread it
 // over several. ErrNotFound is returned if the ClientHello carries no host
 // name.
+//
+// If the ClientHello names more than one host, in more than one server_name
+// extension or in one, the first is taken and the rest of the ClientHello is
+// not looked at, as HTTPHost takes the first Host header.
 func TLSHost(r io.Reader) (string, error) {
 	buf := recordPool.Get().(*recordBuffer)
 	defer func() {
@@ -95,6 +99,9 @@ func readClientHello(r io.Reader, buf *recordBuffer) ([]byte, error) {
 		hello = hello[:start+length]
 		n, err := io.ReadFull(r, hello[start:])
 		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			return nil, fmt.Errorf("record: read %d of %d bytes: %w", n, length, err)
 		}
 

@@ -73,7 +73,8 @@ const (
 // QUIC version 1 and version 2 are understood. ErrNotQUIC is returned,
 // without another datagram being waited for, if the first datagram holds
 // no Initial packet of a QUIC client. ErrNotFound is returned if the
-// ClientHello carries no host name.
+// ClientHello carries no host name. If it names more than one, the first is
+// taken, as TLSHost does.
 func QUICHost(r io.Reader) (string, error) {
 	s := quicPool.Get().(*quicSniffer)
 	defer s.release()
