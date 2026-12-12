@@ -1,5 +1,7 @@
 // Package quicsni finds the host name that a QUIC client asks for, and
-// shares a UDP socket among QUIC servers by that name with a Mux.
+// shares a UDP socket among QUIC servers by that name with a Mux. Package
+// quicid finds it for a client that carries its connection on from another
+// address, by the connection IDs of the servers.
 package quicsni
 
 import (
