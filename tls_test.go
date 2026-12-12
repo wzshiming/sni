@@ -115,6 +115,13 @@ func TestTLSHost(t *testing.T) {
 			want: "example.org",
 		},
 		{
+			name: "first server name extension wins",
+			hello: clientHello(helloSpec{extensions: [][]byte{
+				serverNameExtension("example.org"), alpn, serverNameExtension("example.com"),
+			}}),
+			want: "example.org",
+		},
+		{
 			name: "first host name wins",
 			hello: clientHello(helloSpec{extensions: [][]byte{
 				serverNameListExtension(serverName(0, "example.org"), serverName(0, "example.com")),
@@ -738,4 +745,12 @@ func TestTLSHostMessageShorterThanRecord(t *testing.T) {
 // record returns a handshake record holding content.
 func record(content []byte) []byte {
 	return join([]byte{0x16, 0x03, 0x03}, uint16Bytes(len(content)), content)
+}
+
+// TestTLSHostCutAfterRecordHeader checks that a stream that ends after the
+// header of a record is cut off, not at its end.
+func TestTLSHostCutAfterRecordHeader(t *testing.T) {
+	hello := clientHello(helloSpec{extensions: [][]byte{serverNameExtension("example.org")}})
+	got, err := TLSHost(bytes.NewReader(hello[:recordHeaderLength]))
+	checkResult(t, got, err, "", io.ErrUnexpectedEOF)
 }

@@ -55,19 +55,24 @@ func TestHTTPHost(t *testing.T) {
 			want:    "example.org",
 		},
 		{
-			name:    "more than one host header",
+			name:    "more than one host header takes the first",
 			request: "GET / HTTP/1.1\r\nHost: example.org\r\nHost: example.com\r\n\r\n",
-			wantErr: errAny,
+			want:    "example.org",
 		},
 		{
 			name:    "more than one host header apart",
-			request: "GET / HTTP/1.1\r\nHost: example.org\r\nAccept: */*\r\nhost: example.org\r\n\r\n",
-			wantErr: errAny,
+			request: "GET / HTTP/1.1\r\nHost: example.org\r\nAccept: */*\r\nhost: example.com\r\n\r\n",
+			want:    "example.org",
+		},
+		{
+			name:    "headers after the host header are not checked",
+			request: "GET / HTTP/1.1\r\nHost: example.org\r\nAccept : */*\r\n\x00\r\n\r\n",
+			want:    "example.org",
 		},
 		{
 			name:    "empty host header and another",
 			request: "GET / HTTP/1.1\r\nHost:\r\nHost: example.org\r\n\r\n",
-			wantErr: errAny,
+			wantErr: ErrNotFound,
 		},
 		{
 			name:    "space before the colon",
@@ -247,6 +252,21 @@ func TestHTTPHost(t *testing.T) {
 		{
 			name:    "invalid host is not skipped",
 			request: "GET / HTTP/1.1\r\nHost: example.org example.com\r\nHost: example.net\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "longest host",
+			request: "GET / HTTP/1.1\r\nHost: " + strings.Repeat("a", maxHostNameLength) + ":65535\r\n\r\n",
+			want:    strings.Repeat("a", maxHostNameLength) + ":65535",
+		},
+		{
+			name:    "host too long",
+			request: "GET / HTTP/1.1\r\nHost: " + strings.Repeat("a", maxHostNameLength+1) + ":65535\r\n\r\n",
+			wantErr: errAny,
+		},
+		{
+			name:    "absolute form with a host too long",
+			request: "GET http://" + strings.Repeat("a", maxHTTPHostLength+1) + "/ HTTP/1.1\r\n\r\n",
 			wantErr: errAny,
 		},
 		{
@@ -437,26 +457,30 @@ func TestHTTPHost(t *testing.T) {
 	}
 }
 
-// TestHTTPHostTruncated checks that a request that ends before the end of
-// its headers is an error, however much of it is there: a second Host header
-// could still follow.
+// TestHTTPHostTruncated checks that a request that ends before its Host
+// header and the first byte of the line after it is an error, however much
+// of it is there: that line could continue the Host header. Nothing after
+// that is waited for.
 func TestHTTPHostTruncated(t *testing.T) {
 	request := "GET / HTTP/1.1\r\nUser-Agent: test\r\nHost: example.org\r\nAccept: */*\r\n\r\n"
-	for n := 0; n < len(request); n++ {
+	enough := strings.Index(request, "Accept")
+	for n := 0; n <= enough; n++ {
 		got, err := HTTPHost(strings.NewReader(request[:n]))
 		if err == nil {
 			t.Fatalf("truncated to %q: want error, got host %q", request[:n], got)
 		}
 	}
-	got, err := HTTPHost(strings.NewReader(request))
-	checkResult(t, got, err, "example.org", nil)
+	for n := enough + 1; n <= len(request); n++ {
+		got, err := HTTPHost(strings.NewReader(request[:n]))
+		checkResult(t, got, err, "example.org", nil)
+	}
 
-	// Nothing after the end of the headers is waited for.
-	r := &blockingReader{r: strings.NewReader(request)}
-	got, err = HTTPHost(r)
+	// Nothing after the first byte of the next line is waited for.
+	r := &blockingReader{r: strings.NewReader(request[:enough+1])}
+	got, err := HTTPHost(r)
 	checkResult(t, got, err, "example.org", nil)
 	if r.blocked {
-		t.Error("waited for more data after the end of the headers")
+		t.Error("waited for more data after the host header")
 	}
 }
 
@@ -532,7 +556,7 @@ func TestHTTPHostLongLines(t *testing.T) {
 		{
 			name:    "second host header after a long header",
 			request: "GET / HTTP/1.1\r\nHost: example.org\r\n" + pad("X-Pad: ") + "\r\nHost: example.com\r\n\r\n",
-			wantErr: errAny,
+			want:    "example.org",
 		},
 		{
 			name:    "long folded line after host",
