@@ -271,3 +271,56 @@ func TestMuxLearnedIDs(t *testing.T) {
 	expect(l, append([]byte{0x41}, append(x, "short"...)...))
 	expect(nil, unknown)
 }
+
+// TestMuxIncomplete checks that a Mux reads a ClientHello as its datagrams
+// come, in any order, and gives up on one that is not complete after as
+// many datagrams as Host reads.
+func TestMuxIncomplete(t *testing.T) {
+	chrome := quicTestdata(t, "chrome.hex")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+	_, dcid, _, _ := parseLongHeader(chrome[0])
+
+	mux := NewMux(nil)
+	route := mux.NewRoute()
+	picked := 0
+	pick := func(host string) *Route {
+		picked++
+		if host != "example.org" {
+			t.Errorf("want example.org, got %q", host)
+		}
+		return route
+	}
+
+	// the parts of the ClientHello in reverse order
+	mux.datagram(quicPacket{data: chrome[1], addr: addr}, pick)
+	if s := mux.sessions[string(dcid)]; s == nil || s.sniffer == nil || picked != 0 {
+		t.Fatal("want the session to wait for the rest of the ClientHello")
+	}
+	mux.datagram(quicPacket{data: chrome[0], addr: addr}, pick)
+	if s := mux.sessions[string(dcid)]; s.sniffer != nil || s.route != route || picked != 1 {
+		t.Fatal("want the session routed")
+	}
+	if len(route.queue) != 2 {
+		t.Fatalf("want 2 datagrams routed, got %d", len(route.queue))
+	}
+
+	// A ClientHello whose second part never comes.
+	mux = NewMux(nil)
+	for i := 0; i < maxQUICDatagrams; i++ {
+		if s := mux.sessions[string(dcid)]; i > 0 && s.sniffer == nil {
+			t.Fatalf("gave up after %d datagrams", i)
+		}
+		mux.datagram(quicPacket{data: chrome[0], addr: addr}, pick)
+	}
+	if s := mux.sessions[string(dcid)]; s.sniffer != nil || s.route != nil || s.datagrams != nil {
+		t.Fatalf("want the session dropped after %d datagrams", maxQUICDatagrams)
+	}
+
+	// A pending session that times out gives its sniffer back.
+	mux = NewMux(nil)
+	mux.datagram(quicPacket{data: chrome[0], addr: addr}, pick)
+	mux.sweep(time.Now().Add(quicPendingTimeout + time.Second))
+	if len(mux.sessions) != 0 {
+		t.Fatal("want the pending session forgotten")
+	}
+}

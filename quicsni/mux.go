@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -132,9 +131,9 @@ type udpMsgConn interface {
 // quicSession is a connection by the connection ID that the client chose.
 type quicSession struct {
 	created time.Time
-	// pending is set while the ClientHello is incomplete, and datagrams
-	// holds what came of it so far.
-	pending   bool
+	// sniffer is set while the ClientHello is incomplete. It has read the
+	// datagrams that came of it so far, which are held in datagrams.
+	sniffer   *quicSniffer
 	datagrams []quicPacket
 	// route is where the connection goes, or nil to drop it.
 	route *Route
@@ -274,9 +273,8 @@ func (m *Mux) datagram(p quicPacket, pick func(string) *Route) {
 	}
 	if s := m.sessions[string(dst)]; s != nil {
 		switch {
-		case s.pending:
-			s.datagrams = append(s.datagrams, copyPacket(p))
-			m.sniff(s, pick)
+		case s.sniffer != nil:
+			m.sniff(s, p, pick)
 		case s.route != nil:
 			m.deliver(s.route, p)
 		}
@@ -312,9 +310,9 @@ func (m *Mux) datagram(p quicPacket, pick func(string) *Route) {
 	if len(m.sessions) >= maxQUICMuxSessions {
 		return
 	}
-	s := &quicSession{created: now, pending: true, datagrams: []quicPacket{copyPacket(p)}}
+	s := &quicSession{created: now, sniffer: newSniffer()}
 	m.sessions[string(dst)] = s
-	m.sniff(s, pick)
+	m.sniff(s, p, pick)
 }
 
 // parseLongHeader returns the version and the connection IDs of a long
@@ -371,14 +369,17 @@ func (m *Mux) negotiateVersion(p quicPacket, dst, src []byte) {
 	m.conn.WriteTo(b, p.addr)
 }
 
-// sniff reads the ClientHello from the datagrams of s once it is complete
-// and routes them.
-func (m *Mux) sniff(s *quicSession, pick func(string) *Route) {
-	host, err := Host(&quicPacketReader{packets: s.datagrams})
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+// sniff gives p, the next datagram of the pending session s, to its
+// sniffer, and routes the datagrams of s once the ClientHello is complete.
+// Each datagram is read once, as it comes.
+func (m *Mux) sniff(s *quicSession, p quicPacket, pick func(string) *Route) {
+	s.datagrams = append(s.datagrams, copyPacket(p))
+	host, err := s.sniffer.add(p.data)
+	if err == errIncomplete {
 		return
 	}
-	s.pending = false
+	s.sniffer.release()
+	s.sniffer = nil
 	if err == nil || errors.Is(err, sni.ErrNotFound) {
 		s.route = pick(host)
 	}
@@ -398,7 +399,10 @@ func (m *Mux) sweep(now time.Time) {
 	m.lastSweep = now
 	for id, s := range m.sessions {
 		age := now.Sub(s.created)
-		if age > quicSessionTimeout || (s.pending && age > quicPendingTimeout) {
+		if age > quicSessionTimeout || (s.sniffer != nil && age > quicPendingTimeout) {
+			if s.sniffer != nil {
+				s.sniffer.release()
+			}
 			delete(m.sessions, id)
 		}
 	}
@@ -588,20 +592,6 @@ func addrKey(addr net.Addr) (netip.AddrPort, bool) {
 	}
 	ap := a.AddrPort()
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-}
-
-// quicPacketReader reads one packet a time, and then io.EOF.
-type quicPacketReader struct {
-	packets []quicPacket
-}
-
-func (r *quicPacketReader) Read(b []byte) (int, error) {
-	if len(r.packets) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(b, r.packets[0].data)
-	r.packets = r.packets[1:]
-	return n, nil
 }
 
 // Route is a net.PacketConn of a Mux for one server. It reads the
