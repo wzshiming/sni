@@ -7,6 +7,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -81,37 +82,52 @@ const (
 // ClientHello carries no host name. If it names more than one, the first is
 // taken, as tlssni.Host does.
 func Host(r io.Reader) (string, error) {
-	s := quicPool.Get().(*quicSniffer)
+	s := hostPool.Get().(*quicSniffer)
 	defer s.release()
 
-	for count := 0; count < maxQUICDatagrams; count++ {
+	for {
 		n, readErr := r.Read(s.buffer)
 		if n == 0 && readErr != nil {
-			return "", quicReadError(count, readErr)
+			return "", quicReadError(s.count, readErr)
 		}
-
-		err := s.datagram(s.buffer[:n])
-		if err == nil {
-			hello, err := s.clientHello()
-			if err == nil {
-				return wire.ParseClientHello(hello)
-			}
-			if err != errIncomplete {
-				return "", err
-			}
-		} else if _, ok := err.(*notQUICError); !ok || !s.keys.opened {
-			// Nothing so far was QUIC. A peer that speaks another protocol
-			// may be waiting for an answer, so reading on would block.
-			return "", err
+		host, err := s.add(s.buffer[:n])
+		if err != errIncomplete {
+			return host, err
 		}
-		// Otherwise the datagram is one that a client sends between
-		// those of its ClientHello, such as one with a 0-RTT packet.
-
 		if readErr != nil {
-			return "", quicReadError(count+1, readErr)
+			return "", quicReadError(s.count, readErr)
 		}
 	}
-	return "", fmt.Errorf("client hello incomplete after %d datagrams", maxQUICDatagrams)
+}
+
+// add takes the next datagram of the client and returns the host name once
+// the ClientHello is complete. errIncomplete is returned as long as another
+// datagram is needed for it.
+//
+// The datagram is not kept, so its buffer can be reused for the next one.
+func (s *quicSniffer) add(datagram []byte) (string, error) {
+	s.count++
+	err := s.datagram(datagram)
+	if err == nil {
+		hello, err := s.clientHello()
+		if err == nil {
+			return wire.ParseClientHello(hello)
+		}
+		if err != errIncomplete {
+			return "", err
+		}
+	} else if _, ok := err.(*notQUICError); !ok || !s.keys.opened {
+		// Nothing so far was QUIC. A peer that speaks another protocol
+		// may be waiting for an answer, so reading on would block.
+		return "", err
+	}
+	// Otherwise the datagram is one that a client sends between those of
+	// its ClientHello, such as one with a 0-RTT packet.
+
+	if s.count >= maxQUICDatagrams {
+		return "", fmt.Errorf("client hello incomplete after %d datagrams", maxQUICDatagrams)
+	}
+	return "", errIncomplete
 }
 
 // errIncomplete is returned by clientHello as long as a part of the
@@ -132,9 +148,12 @@ func quicReadError(count int, err error) error {
 // quicSniffer collects the ClientHello from the Initial packets of
 // a connection.
 type quicSniffer struct {
-	// buffer is what the datagrams are read into.
+	// buffer is what Host reads the datagrams into. A sniffer that is
+	// given its datagrams, as a Mux does, has none.
 	buffer []byte
-	keys   quicKeys
+	// count is the number of datagrams taken.
+	count int
+	keys  quicKeys
 	// plain holds the headers and the payloads of the last packets
 	// without their protection.
 	plain []byte
@@ -160,8 +179,8 @@ func (f *quicFragments) Len() int           { return len(*f) }
 func (f *quicFragments) Less(i, j int) bool { return (*f)[i].offset < (*f)[j].offset }
 func (f *quicFragments) Swap(i, j int)      { (*f)[i], (*f)[j] = (*f)[j], (*f)[i] }
 
-// quicPool is a pool of quicSniffer.
-var quicPool = &sync.Pool{
+// hostPool is a pool of quicSniffer with a buffer, for Host.
+var hostPool = &sync.Pool{
 	New: func() interface{} {
 		return &quicSniffer{
 			buffer: make([]byte, maxDatagramLength),
@@ -170,12 +189,29 @@ var quicPool = &sync.Pool{
 	},
 }
 
-// release returns s to the pool.
+// snifferPool is a pool of quicSniffer without a buffer, for those that
+// are given their datagrams. They wait for the next datagram of their
+// client, so they do not keep a buffer as large as hostPool's.
+var snifferPool = &sync.Pool{
+	New: func() interface{} {
+		return &quicSniffer{
+			plain: make([]byte, 0, quicPlainLength),
+		}
+	},
+}
+
+// newSniffer returns a quicSniffer that is given its datagrams with add.
+func newSniffer() *quicSniffer {
+	return snifferPool.Get().(*quicSniffer)
+}
+
+// release returns s to its pool.
 func (s *quicSniffer) release() {
 	// Buffers that grew beyond what a connection normally takes are not
 	// kept, a single large ClientHello would hold them for good.
 	const maxKept = 1 << 16
 	s.keys = quicKeys{}
+	s.count = 0
 	s.plain = s.plain[:0]
 	if cap(s.plain) > maxKept {
 		s.plain = nil
@@ -191,7 +227,11 @@ func (s *quicSniffer) release() {
 	if cap(s.fragments) > 1024 {
 		s.fragments = nil
 	}
-	quicPool.Put(s)
+	if s.buffer != nil {
+		hostPool.Put(s)
+	} else {
+		snifferPool.Put(s)
+	}
 }
 
 // datagram collects the ClientHello data of the Initial packets in
@@ -536,7 +576,17 @@ func (s *quicSniffer) frames(payload []byte) error {
 		frameType := p[0]
 		p = p[1:]
 		switch frameType {
-		case quicFrameTypePadding, quicFrameTypePing:
+		case quicFrameTypePadding:
+			// Padding fills most of a datagram of a client, so its
+			// zeros are skipped eight at a time.
+			for len(p) >= 8 && binary.LittleEndian.Uint64(p) == 0 {
+				p = p[8:]
+			}
+			for len(p) > 0 && p[0] == quicFrameTypePadding {
+				p = p[1:]
+			}
+
+		case quicFrameTypePing:
 
 		case quicFrameTypeAck, quicFrameTypeAckECN:
 			// largest acknowledged, delay

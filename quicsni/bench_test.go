@@ -2,6 +2,7 @@ package quicsni
 
 import (
 	"bytes"
+	"net"
 	"testing"
 )
 
@@ -50,4 +51,49 @@ func benchHost(b *testing.B, datagrams [][]byte, want string) {
 		reads += reader.reads
 	}
 	b.ReportMetric(float64(reads)/float64(b.N), "reads/op")
+}
+
+func BenchmarkMux(b *testing.B) {
+	chrome := quicTestdata(b, "chrome.hex")
+	// a client whose ClientHello comes in two datagrams
+	b.Run("two datagrams", func(b *testing.B) {
+		benchMux(b, chrome[:2])
+	})
+	// a client that sends the first part of its ClientHello again and
+	// again, until the Mux gives up on it
+	b.Run("incomplete", func(b *testing.B) {
+		datagrams := make([][]byte, maxQUICDatagrams)
+		for i := range datagrams {
+			datagrams[i] = chrome[0]
+		}
+		benchMux(b, datagrams)
+	})
+}
+
+// benchMux hands the datagrams of one connection to a Mux, as Serve does,
+// once per iteration.
+func benchMux(b *testing.B, datagrams [][]byte) {
+	mux := NewMux(nil)
+	route := mux.NewRoute()
+	pick := func(string) *Route { return route }
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, d := range datagrams {
+			mux.datagram(quicPacket{data: d, addr: addr}, pick)
+		}
+		b.StopTimer()
+		for id, s := range mux.sessions {
+			if s.sniffer != nil {
+				s.sniffer.release()
+			}
+			delete(mux.sessions, id)
+		}
+		for len(route.queue) > 0 {
+			<-route.queue
+		}
+		b.StartTimer()
+	}
 }
