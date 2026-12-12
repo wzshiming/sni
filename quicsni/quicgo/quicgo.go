@@ -17,9 +17,10 @@
 // Batches of datagrams are not read: the Mux reads one datagram at
 // a time.
 //
-// The package takes a route as the Route interface, which *quicsni.Route
-// satisfies, and does not import quicsni: it works with any version of
-// github.com/wzshiming/sni that has the methods.
+// The functions are generic over the type of the route, which has to
+// satisfy Route, as *quicsni.Route does. The package does not import
+// quicsni: it works with any version of github.com/wzshiming/sni whose
+// Route has the methods.
 package quicgo
 
 import (
@@ -30,8 +31,8 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// Route is what this package needs of a route of a quicsni.Mux, which
-// *quicsni.Route has.
+// Route is the constraint on the type of a route: what this package needs
+// of a route of a quicsni.Mux, which *quicsni.Route has.
 type Route interface {
 	net.PacketConn
 
@@ -58,7 +59,7 @@ type Route interface {
 // NewTransport returns a transport that reads and writes through route
 // and takes its connection IDs from it. Its other fields, such as
 // StatelessResetKey or VerifySourceAddress, may be set before it is used.
-func NewTransport(route Route) *quic.Transport {
+func NewTransport[R Route](route R) *quic.Transport {
 	return &quic.Transport{
 		Conn:                  PacketConn(route),
 		ConnectionIDGenerator: ConnectionIDGenerator(route),
@@ -69,11 +70,11 @@ func NewTransport(route Route) *quic.Transport {
 // of the Mux is a *net.UDPConn, it is a quic.OOBCapablePacketConn that
 // reads and writes the control messages of the datagrams, so that quic-go
 // uses them as it does on the socket.
-func PacketConn(route Route) net.PacketConn {
+func PacketConn[R Route](route R) net.PacketConn {
 	if _, err := route.RawConn(); err != nil {
 		return route
 	}
-	return oobConn{route}
+	return oobConn{Route: route}
 }
 
 // oobConn is a route that quic-go takes for a *net.UDPConn.
@@ -114,15 +115,15 @@ func (c oobConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
 
 // ConnectionIDGenerator returns a generator of the connection IDs of
 // route, for a quic.Transport that reads from route.
-func ConnectionIDGenerator(route Route) quic.ConnectionIDGenerator {
-	return generator{route}
+func ConnectionIDGenerator[R Route](route R) quic.ConnectionIDGenerator {
+	return generator[R]{route}
 }
 
-type generator struct {
-	route Route
+type generator[R Route] struct {
+	route R
 }
 
-func (g generator) GenerateConnectionID() (quic.ConnectionID, error) {
+func (g generator[R]) GenerateConnectionID() (quic.ConnectionID, error) {
 	id, err := g.route.NewConnectionID()
 	if err != nil {
 		return quic.ConnectionID{}, err
@@ -130,6 +131,6 @@ func (g generator) GenerateConnectionID() (quic.ConnectionID, error) {
 	return quic.ConnectionIDFromBytes(id), nil
 }
 
-func (g generator) ConnectionIDLen() int {
+func (g generator[R]) ConnectionIDLen() int {
 	return g.route.ConnectionIDLen()
 }
