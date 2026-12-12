@@ -383,4 +383,9 @@ func TestPacketConn(t *testing.T) {
 
 type packetConn struct{ net.PacketConn }
 
-var _ Route = (*quicsni.Route)(nil)
+// The functions take a *quicsni.Route without a conversion.
+var (
+	_ = NewTransport[*quicsni.Route]
+	_ = PacketConn[*quicsni.Route]
+	_ = ConnectionIDGenerator[*quicsni.Route]
+)
