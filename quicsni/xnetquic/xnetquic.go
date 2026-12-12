@@ -12,14 +12,20 @@
 // as on a socket. An endpoint does not follow a client to another address,
 // and does not use the control messages of the socket, as it does not on
 // any net.PacketConn but a *net.UDPConn.
+//
+// The package takes a route as a net.PacketConn, which *quicsni.Route is,
+// and does not import quicsni: it works with any version of
+// github.com/wzshiming/sni.
 package xnetquic
 
 import (
-	"github.com/wzshiming/sni/quicsni"
+	"net"
+
 	"golang.org/x/net/quic"
 )
 
-// NewEndpoint returns an endpoint that reads and writes through route.
-func NewEndpoint(route *quicsni.Route, config *quic.Config) (*quic.Endpoint, error) {
+// NewEndpoint returns an endpoint that reads and writes through route,
+// a route of a quicsni.Mux.
+func NewEndpoint(route net.PacketConn, config *quic.Config) (*quic.Endpoint, error) {
 	return quic.NewEndpoint(route, config)
 }
