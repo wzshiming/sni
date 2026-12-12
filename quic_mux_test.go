@@ -212,3 +212,62 @@ func TestQUICMuxVersionNegotiation(t *testing.T) {
 		t.Errorf("want one answer, got another %x", buf[:n])
 	}
 }
+
+// TestQUICMuxLearnedIDs checks the routes of servers that make their own
+// connection IDs.
+func TestQUICMuxLearnedIDs(t *testing.T) {
+	mux := NewQUICMux(listenUDP(t))
+	l, m := mux.NewRoute(), mux.NewRoute()
+	go mux.Serve(func(string) *QUICRoute { return nil })
+	defer mux.Close()
+
+	client := listenUDP(t)
+	other := listenUDP(t)
+	send := func(data []byte) {
+		t.Helper()
+		if _, err := client.WriteTo(data, mux.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// expect checks that data goes to want, and to no other route, by
+	// sending data and then a marker that goes to want.
+	marker, _ := l.NewConnectionID()
+	expect := func(want *QUICRoute, data []byte) {
+		t.Helper()
+		send(data)
+		if want == nil {
+			want = l
+			data = append([]byte{0x40}, marker...)
+			send(data)
+		}
+		got, _ := readRoute(t, want)
+		if !bytes.Equal(got, data) {
+			t.Fatalf("want %x, got %x", data, got)
+		}
+	}
+	answer := func(r *QUICRoute, id []byte) {
+		t.Helper()
+		long := append([]byte{0xc0, 0, 0, 0, 1, 4, 9, 9, 9, 9, byte(len(id))}, id...)
+		if _, err := r.WriteTo(long, client.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.WriteTo(long, other.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	x := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	answer(l, x)
+	expect(l, append([]byte{0x41}, append(x, "short"...)...))
+	expect(l, append([]byte{0xe0, 0, 0, 0, 1, 8}, append(x, 0)...))
+	// An ID that l sent encrypted goes by the address.
+	unknown := append([]byte{0x41}, bytes.Repeat([]byte{0xee}, 20)...)
+	expect(l, unknown)
+
+	// Once m talks to the client too, the address is not enough.
+	y := []byte{8, 7, 6, 5, 4, 3, 2, 1}
+	answer(m, y)
+	expect(m, append([]byte{0x41}, append(y, "short"...)...))
+	expect(l, append([]byte{0x41}, append(x, "short"...)...))
+	expect(nil, unknown)
+}

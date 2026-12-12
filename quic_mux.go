@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -33,6 +35,13 @@ const (
 	// ID of the server once it has heard from it.
 	quicPendingTimeout = 10 * time.Second
 	quicSessionTimeout = 60 * time.Second
+
+	// quicLearnedTimeout is how long a QUICMux keeps a connection ID that
+	// it learned, or the address of a client, without a packet with it.
+	quicLearnedTimeout = 5 * time.Minute
+	// maxQUICLearned is the number of connection IDs that a QUICMux
+	// learns. It learns no more before it forgets some.
+	maxQUICLearned = 1 << 16
 
 	// quicOOBLength is the size of the buffer for the control messages
 	// of a datagram, such as its ECN bits and the address it was sent to.
@@ -68,6 +77,15 @@ var quicVersions = []uint32{quicVersion1, quicVersion2}
 // A datagram whose first byte does not have the bit 0x40 set is not QUIC,
 // as for quic-go, and goes to the route given to SetNonQUICRoute, if any.
 //
+// A server that makes its own connection IDs, as golang.org/x/net/quic
+// does, can be given a route too. QUICMux learns the IDs of such a route
+// from the long headers that it writes, where they are not encrypted.
+// Those that the server sends later in NEW_CONNECTION_ID frames are
+// encrypted, so a packet with one goes by the address of the client, if
+// the client talks to only one such route from there. Such a route does
+// not follow a client to another address. golang.org/x/net/quic does not
+// either.
+//
 // If the socket is a *net.UDPConn, the control messages of a datagram,
 // such as its ECN bits, are read with it, see QUICRoute.ReadMsg.
 type QUICMux struct {
@@ -84,6 +102,20 @@ type QUICMux struct {
 	// by the connection ID that the client chose. Only Serve uses them.
 	sessions  map[string]*quicSession
 	lastSweep time.Time
+
+	// learnMu guards the connection IDs that routes made themselves, and
+	// the addresses of the clients that those routes talk to.
+	learnMu        sync.Mutex
+	learned        map[string]*quicLearned
+	learnedLengths map[int]int
+	learnedAddrs   map[netip.AddrPort]map[*QUICRoute]time.Time
+	lastLearnSweep time.Time
+}
+
+// quicLearned is a connection ID that a route made itself.
+type quicLearned struct {
+	route *QUICRoute
+	used  time.Time
 }
 
 // udpMsgConn is a socket that reads and writes control messages, as
@@ -128,6 +160,10 @@ func NewQUICMux(conn net.PacketConn) *QUICMux {
 		block:    block,
 		done:     make(chan struct{}),
 		sessions: map[string]*quicSession{},
+
+		learned:        map[string]*quicLearned{},
+		learnedLengths: map[int]int{},
+		learnedAddrs:   map[netip.AddrPort]map[*QUICRoute]time.Time{},
 	}
 	if _, ok := conn.(*net.UDPConn); ok {
 		m.msgConn = conn.(udpMsgConn)
@@ -218,8 +254,8 @@ func (m *QUICMux) datagram(p quicPacket, pick func(string) *QUICRoute) {
 		switch {
 		case b[0]&0x40 == 0:
 			m.deliver(m.nonQUICRoute(), p)
-		case len(b) >= 1+QUICConnectionIDLength:
-			m.deliver(m.routeOf(b[1:1+QUICConnectionIDLength]), p)
+		default:
+			m.deliver(m.shortHeaderRoute(b, p.addr), p)
 		}
 		return
 	}
@@ -246,6 +282,10 @@ func (m *QUICMux) datagram(p quicPacket, pick func(string) *QUICRoute) {
 	if r := m.routeOf(dst); r != nil {
 		// Also a Version Negotiation packet that answers a route that
 		// dialed.
+		m.deliver(r, p)
+		return
+	}
+	if r := m.learnedRoute(dst); r != nil {
 		m.deliver(r, p)
 		return
 	}
@@ -415,6 +455,138 @@ func (m *QUICMux) routeOf(id []byte) *QUICRoute {
 	return m.routes[index]
 }
 
+// shortHeaderRoute returns the route of a packet with a short header from
+// addr, or nil.
+func (m *QUICMux) shortHeaderRoute(b []byte, addr net.Addr) *QUICRoute {
+	if len(b) >= 1+QUICConnectionIDLength {
+		if r := m.routeOf(b[1 : 1+QUICConnectionIDLength]); r != nil {
+			return r
+		}
+	}
+	m.learnMu.Lock()
+	defer m.learnMu.Unlock()
+	if len(m.learned) == 0 {
+		return nil
+	}
+	now := time.Now()
+	for n := range m.learnedLengths {
+		if len(b) < 1+n {
+			continue
+		}
+		if l := m.learned[string(b[1:1+n])]; l != nil {
+			l.used = now
+			return l.route
+		}
+	}
+	// An ID that the server sent encrypted.
+	key, ok := addrKey(addr)
+	if !ok {
+		return nil
+	}
+	routes := m.learnedAddrs[key]
+	if len(routes) != 1 {
+		return nil
+	}
+	for r := range routes {
+		routes[r] = now
+		return r
+	}
+	return nil
+}
+
+// learnedRoute returns the route that made the connection ID id, or nil.
+func (m *QUICMux) learnedRoute(id []byte) *QUICRoute {
+	m.learnMu.Lock()
+	defer m.learnMu.Unlock()
+	if l := m.learned[string(id)]; l != nil {
+		l.used = time.Now()
+		return l.route
+	}
+	return nil
+}
+
+// observe learns from a datagram that r writes to addr the connection ID
+// that r made itself, if it did, and the address of the client.
+func (m *QUICMux) observe(r *QUICRoute, b []byte, addr net.Addr) {
+	if len(b) == 0 {
+		return
+	}
+	var id []byte
+	if b[0]&0x80 != 0 {
+		version, _, src, ok := parseLongHeader(b)
+		if !ok || version == 0 || len(src) == 0 || len(src) > quicMaxConnIDLength || m.routeOf(src) == r {
+			return
+		}
+		id = src
+	} else if atomic.LoadInt32(&r.learns) == 0 {
+		return
+	}
+	key, ok := addrKey(addr)
+
+	m.learnMu.Lock()
+	defer m.learnMu.Unlock()
+	now := time.Now()
+	m.sweepLearned(now)
+	if id != nil {
+		if l := m.learned[string(id)]; l != nil {
+			l.route, l.used = r, now
+		} else if len(m.learned) < maxQUICLearned {
+			m.learned[string(id)] = &quicLearned{route: r, used: now}
+			m.learnedLengths[len(id)]++
+		}
+		atomic.StoreInt32(&r.learns, 1)
+	}
+	if ok {
+		routes := m.learnedAddrs[key]
+		if routes == nil {
+			routes = map[*QUICRoute]time.Time{}
+			m.learnedAddrs[key] = routes
+		}
+		routes[r] = now
+	}
+}
+
+// sweepLearned forgets what was not used for a while, once a second.
+func (m *QUICMux) sweepLearned(now time.Time) {
+	if now.Sub(m.lastLearnSweep) < time.Second {
+		return
+	}
+	m.lastLearnSweep = now
+	for id, l := range m.learned {
+		if now.Sub(l.used) > quicLearnedTimeout || l.route.isClosed() {
+			delete(m.learned, id)
+			if m.learnedLengths[len(id)]--; m.learnedLengths[len(id)] == 0 {
+				delete(m.learnedLengths, len(id))
+			}
+		}
+	}
+	for key, routes := range m.learnedAddrs {
+		for r, used := range routes {
+			if now.Sub(used) > quicLearnedTimeout || r.isClosed() {
+				delete(routes, r)
+			}
+		}
+		if len(routes) == 0 {
+			delete(m.learnedAddrs, key)
+		}
+	}
+}
+
+// addrKey returns addr as a key that does not depend on how the address
+// was written.
+func addrKey(addr net.Addr) (netip.AddrPort, bool) {
+	a, ok := addr.(*net.UDPAddr)
+	if !ok {
+		ap, err := netip.ParseAddrPort(addr.String())
+		if err != nil {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+	}
+	ap := a.AddrPort()
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+}
+
 // quicPacketReader reads one packet a time, and then io.EOF.
 type quicPacketReader struct {
 	packets []quicPacket
@@ -432,7 +604,8 @@ func (r *quicPacketReader) Read(b []byte) (int, error) {
 // QUICRoute is a net.PacketConn of a QUICMux for one server. It reads the
 // datagrams that the QUICMux routes to it and writes to the socket.
 //
-// The server must take its connection IDs from NewConnectionID.
+// A server should take its connection IDs from NewConnectionID, see
+// QUICMux for one that does not.
 type QUICRoute struct {
 	mux   *QUICMux
 	index uint16
@@ -441,6 +614,9 @@ type QUICRoute struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 	deadline  deadline
+
+	// learns is set once r wrote a connection ID that it made itself.
+	learns int32
 }
 
 // NewConnectionID returns a new connection ID, of QUICConnectionIDLength
@@ -499,6 +675,7 @@ func (r *QUICRoute) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if r.isClosed() {
 		return 0, net.ErrClosed
 	}
+	r.mux.observe(r, b, addr)
 	return r.mux.conn.WriteTo(b, addr)
 }
 
@@ -510,6 +687,7 @@ func (r *QUICRoute) WriteMsg(b, oob []byte, addr net.Addr) (n, oobn int, err err
 	if r.isClosed() {
 		return 0, 0, net.ErrClosed
 	}
+	r.mux.observe(r, b, addr)
 	udpAddr, ok := addr.(*net.UDPAddr)
 	if r.mux.msgConn == nil || !ok {
 		if len(oob) > 0 {
