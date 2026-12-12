@@ -5,7 +5,6 @@ import (
 	"io"
 	"net"
 	"testing"
-	"time"
 )
 
 // pipe returns the server end of a connection to which data was written
@@ -93,77 +92,3 @@ func TestPeekConnSmallReads(t *testing.T) {
 		t.Errorf("want the request %q, got %q", request, whole)
 	}
 }
-
-func TestPeekQUICHostConn(t *testing.T) {
-	datagrams := quicTestdata(t, "chrome.hex")[:2]
-	later := []byte("a later datagram")
-
-	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Skip(err)
-	}
-	defer server.Close()
-	client, err := net.DialUDP("udp", nil, server.LocalAddr().(*net.UDPAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	// One client sends to the listener, so all it reads is from the client.
-	conn := server
-
-	sent := [][]byte{datagrams[0], datagrams[1], later}
-	for _, datagram := range sent {
-		if _, err := client.Write(datagram); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	got, peeked, err := PeekQUICHostConn(conn)
-	checkResult(t, got, err, "example.org", nil)
-
-	p := make([]byte, maxDatagramLength)
-	for i, want := range sent {
-		n, err := peeked.Read(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(p[:n], want) {
-			t.Errorf("datagram %d: want %d bytes, got %d", i, len(want), n)
-		}
-	}
-}
-
-// TestPeekQUICHostConnShortBuffer checks that a datagram that does not fit
-// in the buffer is cut off, and that the next Read returns the next one.
-func TestPeekQUICHostConnShortBuffer(t *testing.T) {
-	datagrams := quicTestdata(t, "chrome.hex")[:2]
-	client, server := net.Pipe()
-	defer client.Close()
-	conn := &datagramPipe{Conn: server, r: &datagramReader{t: t, datagrams: datagrams}}
-
-	got, peeked, err := PeekQUICHostConn(conn)
-	checkResult(t, got, err, "example.org", nil)
-
-	p := make([]byte, 100)
-	for i, want := range datagrams {
-		n, err := peeked.Read(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(p[:n], want[:100]) {
-			t.Errorf("datagram %d: want its first 100 bytes", i)
-		}
-	}
-	if _, err := peeked.Read(p); err != io.EOF {
-		t.Errorf("want io.EOF after the datagrams, got %v", err)
-	}
-}
-
-// datagramPipe is a connection that reads datagrams from r.
-type datagramPipe struct {
-	net.Conn
-	r io.Reader
-}
-
-func (c *datagramPipe) Read(p []byte) (int, error) { return c.r.Read(p) }

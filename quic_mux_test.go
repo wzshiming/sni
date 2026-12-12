@@ -56,8 +56,8 @@ func TestQUICMux(t *testing.T) {
 		}
 	}
 
-	// A datagram that is not QUIC goes nowhere.
-	send(client, bytes.Repeat([]byte{0xc0}, 1200))
+	// A datagram that is not QUIC goes nowhere yet.
+	send(client, []byte{0x00, 0x01, 0x00, 0x00})
 
 	// The ClientHello comes in two datagrams, and goes to the route of
 	// its host.
@@ -115,10 +115,24 @@ func TestQUICMux(t *testing.T) {
 		t.Errorf("want the answer, got %q, %v", buf[:n], err)
 	}
 
-	// A deadline that passed ends a read.
+	// A deadline that passed ends a read. A route has no write deadline.
 	a.SetReadDeadline(time.Now())
 	if _, _, err := a.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("want the deadline exceeded, got %v", err)
+	}
+	if err := a.SetWriteDeadline(time.Now()); err == nil {
+		t.Error("want no write deadline")
+	}
+	if err := a.SetDeadline(time.Now()); err == nil {
+		t.Error("want no deadline")
+	}
+
+	// Datagrams that are not QUIC go to their route once it is set.
+	mux.SetNonQUICRoute(b)
+	stun := []byte{0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4}
+	send(client, stun)
+	if got, _ := readRoute(t, b); !bytes.Equal(got, stun) {
+		t.Errorf("want the datagram that is not QUIC, got %q", got)
 	}
 
 	mux.Close()
@@ -156,5 +170,45 @@ func TestQUICMuxConnectionIDs(t *testing.T) {
 	other, _ := NewQUICMux(nil).NewRoute().NewConnectionID()
 	if r := mux.routeOf(other); r != nil {
 		t.Error("a connection ID of another mux routes")
+	}
+}
+
+func TestQUICMuxVersionNegotiation(t *testing.T) {
+	mux := NewQUICMux(listenUDP(t))
+	go mux.Serve(func(string) *QUICRoute { return nil })
+	defer mux.Close()
+	client := listenUDP(t)
+
+	dst := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}
+	src := []byte{0xa, 0xb, 0xc}
+	packet := append([]byte{0xc0, 0x1a, 0x2a, 0x3a, 0x4a, byte(len(dst))}, dst...)
+	packet = append(append(packet, byte(len(src))), src...)
+
+	// A datagram too short to start a connection is not answered.
+	if _, err := client.WriteTo(packet, mux.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	padded := append(append([]byte{}, packet...), make([]byte, 1200-len(packet))...)
+	if _, err := client.WriteTo(padded, mux.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+
+	client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1500)
+	n, _, err := client.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := buf[:n]
+	want := append([]byte{0, 0, 0, 0, byte(len(src))}, src...)
+	want = append(append(want, byte(len(dst))), dst...)
+	want = append(want, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf)
+	if got[0]&0xc0 != 0xc0 || !bytes.Equal(got[1:], want) {
+		t.Errorf("want a version negotiation packet %x, got %x", want, got)
+	}
+
+	client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, _, err := client.ReadFrom(buf); err == nil {
+		t.Errorf("want one answer, got another %x", buf[:n])
 	}
 }

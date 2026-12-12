@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,30 +33,65 @@ const (
 	// ID of the server once it has heard from it.
 	quicPendingTimeout = 10 * time.Second
 	quicSessionTimeout = 60 * time.Second
+
+	// quicOOBLength is the size of the buffer for the control messages
+	// of a datagram, such as its ECN bits and the address it was sent to.
+	quicOOBLength = 256
 )
+
+var (
+	errNoWriteDeadline = errors.New("sni: a QUICRoute shares its socket and has no write deadline")
+	errNoMsg           = errors.New("sni: the socket of the QUICMux is not a *net.UDPConn")
+)
+
+// quicVersions are the versions that QUICHost reads, and so the versions
+// that a QUICMux routes, in the order it prefers them.
+var quicVersions = []uint32{quicVersion1, quicVersion2}
 
 // QUICMux shares a UDP socket among QUIC servers in the same process by
 // the host name that a client asks for, such as a quic.Transport of
-// quic-go for each host.
+// quic-go for each host. Package github.com/wzshiming/sni/quicgo puts
+// quic-go behind it.
 //
 // A server is given a QUICRoute as its net.PacketConn and must take its
 // connection IDs from QUICRoute.NewConnectionID. The route is encrypted in
 // those, so that QUICMux routes the packets of a connection by its
 // connection ID and not by the address of the client: a client that
-// changes its address, as QUIC lets it, stays with its server. A first
-// datagram of a client is routed by the host name in its ClientHello.
+// changes its address, as QUIC lets it, stays with its server. A server
+// can also dial from its route, as the answers come to its connection IDs.
+//
+// The first datagrams of a client are routed by the host name in its
+// ClientHello, so that only QUIC version 1 and version 2 are routed. QUICMux
+// answers a client of another version with a Version Negotiation packet
+// that offers those.
+//
+// A datagram whose first byte does not have the bit 0x40 set is not QUIC,
+// as for quic-go, and goes to the route given to SetNonQUICRoute, if any.
+//
+// If the socket is a *net.UDPConn, the control messages of a datagram,
+// such as its ECN bits, are read with it, see QUICRoute.ReadMsg.
 type QUICMux struct {
-	conn  net.PacketConn
-	block cipher.Block
-	done  chan struct{}
+	conn    net.PacketConn
+	msgConn udpMsgConn
+	block   cipher.Block
+	done    chan struct{}
 
-	mu     sync.RWMutex
-	routes []*QUICRoute
+	mu      sync.RWMutex
+	routes  []*QUICRoute
+	nonQUIC *QUICRoute
 
 	// sessions are the connections whose ClientHello was or is being read,
 	// by the connection ID that the client chose. Only Serve uses them.
 	sessions  map[string]*quicSession
 	lastSweep time.Time
+}
+
+// udpMsgConn is a socket that reads and writes control messages, as
+// a *net.UDPConn does.
+type udpMsgConn interface {
+	ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.UDPAddr, err error)
+	WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err error)
+	SyscallConn() (syscall.RawConn, error)
 }
 
 // quicSession is a connection by the connection ID that the client chose.
@@ -69,9 +105,12 @@ type quicSession struct {
 	route *QUICRoute
 }
 
+// quicPacket is a datagram with its control messages.
 type quicPacket struct {
-	data []byte
-	addr net.Addr
+	data  []byte
+	oob   []byte
+	flags int
+	addr  net.Addr
 }
 
 // NewQUICMux returns a QUICMux that reads from conn once Serve is called.
@@ -84,12 +123,16 @@ func NewQUICMux(conn net.PacketConn) *QUICMux {
 	if err != nil {
 		panic(err)
 	}
-	return &QUICMux{
+	m := &QUICMux{
 		conn:     conn,
 		block:    block,
 		done:     make(chan struct{}),
 		sessions: map[string]*quicSession{},
 	}
+	if _, ok := conn.(*net.UDPConn); ok {
+		m.msgConn = conn.(udpMsgConn)
+	}
+	return m
 }
 
 // NewRoute returns a route of m for a server. It panics after 65536 routes.
@@ -109,6 +152,15 @@ func (m *QUICMux) NewRoute() *QUICRoute {
 	return r
 }
 
+// SetNonQUICRoute sets the route of the datagrams that are not QUIC, such
+// as those of STUN, which quic-go gives to Transport.ReadNonQUICPacket.
+// They are dropped if r is nil, as they are at first.
+func (m *QUICMux) SetNonQUICRoute(r *QUICRoute) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nonQUIC = r
+}
+
 // Serve reads datagrams from the socket and hands them to the routes,
 // until reading fails, and returns that error. The routes cannot read
 // after that.
@@ -121,12 +173,26 @@ func (m *QUICMux) NewRoute() *QUICRoute {
 func (m *QUICMux) Serve(route func(host string) *QUICRoute) error {
 	defer close(m.done)
 	buf := make([]byte, maxDatagramLength)
+	var oob []byte
+	if m.msgConn != nil {
+		oob = make([]byte, quicOOBLength)
+	}
 	for {
-		n, addr, err := m.conn.ReadFrom(buf)
-		if err != nil {
-			return err
+		var p quicPacket
+		if m.msgConn != nil {
+			n, oobn, flags, addr, err := m.msgConn.ReadMsgUDP(buf, oob)
+			if err != nil {
+				return err
+			}
+			p = quicPacket{data: buf[:n], oob: oob[:oobn], flags: flags, addr: addr}
+		} else {
+			n, addr, err := m.conn.ReadFrom(buf)
+			if err != nil {
+				return err
+			}
+			p = quicPacket{data: buf[:n], addr: addr}
 		}
-		m.datagram(buf[:n], addr, route)
+		m.datagram(p, route)
 	}
 }
 
@@ -140,59 +206,126 @@ func (m *QUICMux) Close() error {
 	return m.conn.Close()
 }
 
-func (m *QUICMux) datagram(b []byte, addr net.Addr, pick func(string) *QUICRoute) {
+// datagram routes p, whose buffers it does not keep.
+func (m *QUICMux) datagram(p quicPacket, pick func(string) *QUICRoute) {
+	b := p.data
 	if len(b) == 0 {
 		return
 	}
 	if b[0]&0x80 == 0 {
 		// A short header carries the connection ID of the server, of
 		// which it does not tell the length.
-		if len(b) >= 1+QUICConnectionIDLength {
-			if r := m.routeOf(b[1 : 1+QUICConnectionIDLength]); r != nil {
-				r.deliver(quicPacket{data: append([]byte{}, b...), addr: addr})
-			}
+		switch {
+		case b[0]&0x40 == 0:
+			m.deliver(m.nonQUICRoute(), p)
+		case len(b) >= 1+QUICConnectionIDLength:
+			m.deliver(m.routeOf(b[1:1+QUICConnectionIDLength]), p)
 		}
 		return
 	}
 
-	// A long header: its version, then the destination connection ID.
-	if len(b) < 6 {
+	// A long header: its version, then the connection IDs, which may be
+	// longer than 20 bytes in a version that is not known.
+	version, dst, src, ok := parseLongHeader(b)
+	if !ok {
+		if b[0]&0x40 == 0 {
+			m.deliver(m.nonQUICRoute(), p)
+		}
 		return
 	}
-	idLen := int(b[5])
-	if idLen > quicMaxConnIDLength || len(b) < 6+idLen {
-		return
-	}
-	id := b[6 : 6+idLen]
-	p := quicPacket{data: append([]byte{}, b...), addr: addr}
-
-	now := time.Now()
-	if s := m.sessions[string(id)]; s != nil {
+	if s := m.sessions[string(dst)]; s != nil {
 		switch {
 		case s.pending:
-			s.datagrams = append(s.datagrams, p)
+			s.datagrams = append(s.datagrams, copyPacket(p))
 			m.sniff(s, pick)
 		case s.route != nil:
-			s.route.deliver(p)
+			m.deliver(s.route, p)
 		}
 		return
 	}
-	if r := m.routeOf(id); r != nil {
-		r.deliver(p)
+	if r := m.routeOf(dst); r != nil {
+		// Also a Version Negotiation packet that answers a route that
+		// dialed.
+		m.deliver(r, p)
+		return
+	}
+	if b[0]&0x40 == 0 {
+		m.deliver(m.nonQUICRoute(), p)
+		return
+	}
+	switch {
+	case version == 0:
+		// A Version Negotiation packet comes from a server.
+		return
+	case !isQUICMuxVersion(version):
+		m.negotiateVersion(p, dst, src)
+		return
+	case len(dst) > quicMaxConnIDLength:
 		return
 	}
 
-	if binary.BigEndian.Uint32(b[1:5]) == 0 {
-		// A version negotiation packet comes from a server.
-		return
-	}
+	now := time.Now()
 	m.sweep(now)
 	if len(m.sessions) >= maxQUICMuxSessions {
 		return
 	}
-	s := &quicSession{created: now, pending: true, datagrams: []quicPacket{p}}
-	m.sessions[string(id)] = s
+	s := &quicSession{created: now, pending: true, datagrams: []quicPacket{copyPacket(p)}}
+	m.sessions[string(dst)] = s
 	m.sniff(s, pick)
+}
+
+// parseLongHeader returns the version and the connection IDs of a long
+// header, as all versions have them, see RFC 8999.
+func parseLongHeader(b []byte) (version uint32, dst, src []byte, ok bool) {
+	if len(b) < 6 {
+		return 0, nil, nil, false
+	}
+	version = binary.BigEndian.Uint32(b[1:5])
+	b = b[5:]
+	dstLen := int(b[0])
+	if len(b) < 1+dstLen+1 {
+		return 0, nil, nil, false
+	}
+	dst, b = b[1:1+dstLen], b[1+dstLen:]
+	srcLen := int(b[0])
+	if len(b) < 1+srcLen {
+		return 0, nil, nil, false
+	}
+	return version, dst, b[1 : 1+srcLen], true
+}
+
+func isQUICMuxVersion(version uint32) bool {
+	for _, v := range quicVersions {
+		if v == version {
+			return true
+		}
+	}
+	return false
+}
+
+// negotiateVersion answers a client that asks for a version that is not
+// routed with the versions that are, see RFC 9000 section 6.
+func (m *QUICMux) negotiateVersion(p quicPacket, dst, src []byte) {
+	// The datagram has to be one that could start a connection.
+	if len(p.data) < quicMinInitialDatagram {
+		return
+	}
+	b := make([]byte, 1, 1+4+1+len(src)+1+len(dst)+4*len(quicVersions))
+	if _, err := rand.Read(b); err != nil {
+		return
+	}
+	// The bit 0x40 is set, as RFC 9000 asks of a server that shares its
+	// socket with other protocols.
+	b[0] |= 0xc0
+	b = append(b, 0, 0, 0, 0)
+	b = append(b, byte(len(src)))
+	b = append(b, src...)
+	b = append(b, byte(len(dst)))
+	b = append(b, dst...)
+	for _, v := range quicVersions {
+		b = append(b, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	}
+	m.conn.WriteTo(b, p.addr)
 }
 
 // sniff reads the ClientHello from the datagrams of s once it is complete
@@ -226,6 +359,27 @@ func (m *QUICMux) sweep(now time.Time) {
 			delete(m.sessions, id)
 		}
 	}
+}
+
+// deliver hands a copy of p to r, if r is not nil.
+func (m *QUICMux) deliver(r *QUICRoute, p quicPacket) {
+	if r != nil {
+		r.deliver(copyPacket(p))
+	}
+}
+
+func copyPacket(p quicPacket) quicPacket {
+	b := make([]byte, len(p.data)+len(p.oob))
+	copy(b, p.data)
+	copy(b[len(p.data):], p.oob)
+	p.data, p.oob = b[:len(p.data):len(p.data)], b[len(p.data):]
+	return p
+}
+
+func (m *QUICMux) nonQUICRoute() *QUICRoute {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.nonQUIC
 }
 
 // connectionID returns a new connection ID of the route with index.
@@ -312,33 +466,97 @@ func (r *QUICRoute) deliver(p quicPacket) {
 // ReadFrom reads the next datagram routed to r. As with UDP, what does not
 // fit in b is lost.
 func (r *QUICRoute) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, _, _, addr, err := r.ReadMsg(b, nil)
+	return n, addr, err
+}
+
+// ReadMsg is like ReadFrom, but also reads the control messages of the
+// datagram into oob, as ReadMsgUDP of a *net.UDPConn does, if the socket
+// of the QUICMux is one. Which control messages come is set on the socket,
+// see RawConn. What does not fit in oob is lost.
+func (r *QUICRoute) ReadMsg(b, oob []byte) (n, oobn, flags int, addr net.Addr, err error) {
 	select {
 	case <-r.closed:
-		return 0, nil, net.ErrClosed
+		return 0, 0, 0, nil, net.ErrClosed
 	case <-r.deadline.wait():
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, 0, 0, nil, os.ErrDeadlineExceeded
 	default:
 	}
 	select {
 	case p := <-r.queue:
-		return copy(b, p.data), p.addr, nil
+		return copy(b, p.data), copy(oob, p.oob), p.flags, p.addr, nil
 	case <-r.closed:
-		return 0, nil, net.ErrClosed
+		return 0, 0, 0, nil, net.ErrClosed
 	case <-r.mux.done:
-		return 0, nil, net.ErrClosed
+		return 0, 0, 0, nil, net.ErrClosed
 	case <-r.deadline.wait():
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, 0, 0, nil, os.ErrDeadlineExceeded
 	}
 }
 
 // WriteTo writes to the socket of the QUICMux.
 func (r *QUICRoute) WriteTo(b []byte, addr net.Addr) (int, error) {
-	select {
-	case <-r.closed:
+	if r.isClosed() {
 		return 0, net.ErrClosed
-	default:
 	}
 	return r.mux.conn.WriteTo(b, addr)
+}
+
+// WriteMsg is like WriteTo, but also writes the control messages in oob,
+// such as the ECN bits or the size of the segments, as WriteMsgUDP of
+// a *net.UDPConn does. It fails with oob if the socket of the QUICMux is
+// not one.
+func (r *QUICRoute) WriteMsg(b, oob []byte, addr net.Addr) (n, oobn int, err error) {
+	if r.isClosed() {
+		return 0, 0, net.ErrClosed
+	}
+	udpAddr, ok := addr.(*net.UDPAddr)
+	if r.mux.msgConn == nil || !ok {
+		if len(oob) > 0 {
+			return 0, 0, errNoMsg
+		}
+		n, err := r.mux.conn.WriteTo(b, addr)
+		return n, 0, err
+	}
+	return r.mux.msgConn.WriteMsgUDP(b, oob, udpAddr)
+}
+
+// RawConn returns the raw connection of the socket of the QUICMux, so that
+// its options can be set, such as which control messages ReadMsg reads.
+// The socket is shared: what is set is set for all routes, and it must not
+// be read from or written to.
+func (r *QUICRoute) RawConn() (syscall.RawConn, error) {
+	if r.mux.msgConn == nil {
+		return nil, errNoMsg
+	}
+	return r.mux.msgConn.SyscallConn()
+}
+
+// SetReadBuffer sets the size of the receive buffer of the socket of the
+// QUICMux, which all routes share.
+func (r *QUICRoute) SetReadBuffer(bytes int) error {
+	if c, ok := r.mux.conn.(interface{ SetReadBuffer(int) error }); ok {
+		return c.SetReadBuffer(bytes)
+	}
+	return errNoMsg
+}
+
+// SetWriteBuffer sets the size of the send buffer of the socket of the
+// QUICMux, which all routes share.
+func (r *QUICRoute) SetWriteBuffer(bytes int) error {
+	if c, ok := r.mux.conn.(interface{ SetWriteBuffer(int) error }); ok {
+		return c.SetWriteBuffer(bytes)
+	}
+	return errNoMsg
+}
+
+func (r *QUICRoute) isClosed() bool {
+	select {
+	case <-r.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // Close closes r, and drops what is routed to it. The socket stays open.
@@ -352,21 +570,21 @@ func (r *QUICRoute) LocalAddr() net.Addr {
 	return r.mux.conn.LocalAddr()
 }
 
-// SetDeadline sets the read deadline of r.
+// SetDeadline fails: a route has only a read deadline, see SetReadDeadline.
 func (r *QUICRoute) SetDeadline(t time.Time) error {
-	return r.SetReadDeadline(t)
+	return errNoWriteDeadline
 }
 
-// SetReadDeadline sets the deadline of ReadFrom.
+// SetReadDeadline sets the deadline of ReadFrom and ReadMsg.
 func (r *QUICRoute) SetReadDeadline(t time.Time) error {
 	r.deadline.set(t)
 	return nil
 }
 
-// SetWriteDeadline does nothing: the socket is shared, and a write to it
-// does not wait.
+// SetWriteDeadline fails: the socket is shared, so a route cannot set
+// a deadline for its writes.
 func (r *QUICRoute) SetWriteDeadline(t time.Time) error {
-	return nil
+	return errNoWriteDeadline
 }
 
 // deadline is a channel that is closed once a time has come.
@@ -385,8 +603,7 @@ func (d *deadline) set(t time.Time) {
 	}
 	d.timer = nil
 
-	closed := isClosedChan(d.cancel)
-	if d.cancel == nil || closed {
+	if d.cancel == nil || isClosedChan(d.cancel) {
 		d.cancel = make(chan struct{})
 	}
 	if t.IsZero() {
@@ -410,9 +627,6 @@ func (d *deadline) wait() chan struct{} {
 }
 
 func isClosedChan(c chan struct{}) bool {
-	if c == nil {
-		return false
-	}
 	select {
 	case <-c:
 		return true
