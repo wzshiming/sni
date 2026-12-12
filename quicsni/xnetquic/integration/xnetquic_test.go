@@ -1,4 +1,4 @@
-package xnetquic
+package integration
 
 import (
 	"bufio"
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/sni/quicsni"
+	"github.com/wzshiming/sni/quicsni/xnetquic"
 	"golang.org/x/net/quic"
 )
 
@@ -145,7 +146,7 @@ func newSetup(t *testing.T) *setup {
 	for _, name := range []string{"a.test", "b.test", "r.test"} {
 		route := s.mux.NewRoute()
 		byHost[name] = route
-		ep, err := NewEndpoint(route, &quic.Config{TLSConfig: s.serverTLS, RequireAddressValidation: name == "r.test"})
+		ep, err := xnetquic.NewEndpoint(route, &quic.Config{TLSConfig: s.serverTLS, RequireAddressValidation: name == "r.test"})
 		if err != nil {
 			t.Fatal(err)
 		}

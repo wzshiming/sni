@@ -40,7 +40,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [quicsni/quicgo, quicsni/xnetquic]
+        # quicgo and xnetquic, and the modules that test them behind
+        # a quicsni.Mux, which are apart so that the published modules
+        # do not require the root module
+        module:
+          - quicsni/quicgo
+          - quicsni/quicgo/integration
+          - quicsni/xnetquic
+          - quicsni/xnetquic/integration
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

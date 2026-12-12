@@ -1,4 +1,4 @@
-package quicgo
+package integration
 
 import (
 	"bufio"
@@ -19,6 +19,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/wzshiming/sni/quicsni"
+	"github.com/wzshiming/sni/quicsni/quicgo"
 )
 
 const alpn = "sni-test"
@@ -157,7 +158,7 @@ func newSetup(t *testing.T) *setup {
 	for _, name := range []string{"a.test", "b.test", "r.test"} {
 		route := s.mux.NewRoute()
 		byHost[name] = route
-		tr := NewTransport(route)
+		tr := quicgo.NewTransport(route)
 		if name == "r.test" {
 			tr.VerifySourceAddress = func(net.Addr) bool {
 				s.retries.Add(1)
@@ -175,7 +176,7 @@ func newSetup(t *testing.T) *setup {
 
 	route := s.mux.NewRoute()
 	s.mux.SetNonQUICRoute(route)
-	s.nonQUIC = NewTransport(route)
+	s.nonQUIC = quicgo.NewTransport(route)
 	t.Cleanup(func() { s.nonQUIC.Close() })
 
 	go s.mux.Serve(func(host string) *quicsni.Route { return byHost[host] })
@@ -373,10 +374,10 @@ func TestQUICMuxNonQUIC(t *testing.T) {
 // TestPacketConn checks that a route is taken for a UDP socket by quic-go
 // only if the socket of the Mux is one.
 func TestPacketConn(t *testing.T) {
-	if _, ok := PacketConn(quicsni.NewMux(listenUDP(t)).NewRoute()).(quic.OOBCapablePacketConn); !ok {
+	if _, ok := quicgo.PacketConn(quicsni.NewMux(listenUDP(t)).NewRoute()).(quic.OOBCapablePacketConn); !ok {
 		t.Error("want an OOBCapablePacketConn on a UDP socket")
 	}
-	if _, ok := PacketConn(quicsni.NewMux(packetConn{}).NewRoute()).(quic.OOBCapablePacketConn); ok {
+	if _, ok := quicgo.PacketConn(quicsni.NewMux(packetConn{}).NewRoute()).(quic.OOBCapablePacketConn); ok {
 		t.Error("want no OOBCapablePacketConn on another")
 	}
 }
@@ -385,7 +386,7 @@ type packetConn struct{ net.PacketConn }
 
 // The functions take a *quicsni.Route without a conversion.
 var (
-	_ = NewTransport[*quicsni.Route]
-	_ = PacketConn[*quicsni.Route]
-	_ = ConnectionIDGenerator[*quicsni.Route]
+	_ = quicgo.NewTransport[*quicsni.Route]
+	_ = quicgo.PacketConn[*quicsni.Route]
+	_ = quicgo.ConnectionIDGenerator[*quicsni.Route]
 )
