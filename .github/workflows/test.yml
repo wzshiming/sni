@@ -35,6 +35,20 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+  quicgo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: quicgo/go.mod
+      - name: Vet
+        working-directory: quicgo
+        run: go vet ./...
+      - name: Test
+        working-directory: quicgo
+        run: go test -race ./...
+
   fuzz:
     runs-on: ubuntu-latest
     strategy:
