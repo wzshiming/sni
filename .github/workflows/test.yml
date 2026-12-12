@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: [quicgo, xnetquic]
+        module: [quicsni/quicgo, quicsni/xnetquic]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [FuzzTLSHost, FuzzHTTPHost, FuzzQUICHost]
+        package: [tlssni, httpsni, quicsni]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -66,10 +66,10 @@ jobs:
           go-version: stable
       - name: Fuzz
         # Only one fuzz target can run at a time.
-        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 60s .
+        run: go test -run '^$' -fuzz '^FuzzHost$' -fuzztime 60s ./${{ matrix.package }}
       - name: Upload the failing input
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}-failure
-          path: testdata/fuzz
+          name: ${{ matrix.package }}-fuzz-failure
+          path: ${{ matrix.package }}/testdata/fuzz
