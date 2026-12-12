@@ -12,13 +12,6 @@ it by host before it is handed on.
 | [httpsni](https://pkg.go.dev/github.com/wzshiming/sni/httpsni) | the Host of an HTTP/1.x request |
 | [quicsni](https://pkg.go.dev/github.com/wzshiming/sni/quicsni) | the server_name of a QUIC Initial packet, and a Mux that shares a UDP socket among QUIC servers by host |
 
-```go
-host, conn, err := tlssni.PeekHostConn(conn)
-if errors.Is(err, tlssni.ErrNotTLS) {
-	host, conn, err = httpsni.PeekHostConn(conn)
-}
-```
-
 [quicgo](https://pkg.go.dev/github.com/wzshiming/sni/quicsni/quicgo) and
 [xnetquic](https://pkg.go.dev/github.com/wzshiming/sni/quicsni/xnetquic) put the QUIC
 servers of quic-go and golang.org/x/net/quic behind a quicsni.Mux.
